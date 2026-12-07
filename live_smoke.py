@@ -15,16 +15,30 @@ from google.genai import types
 from data_engine import CallSession, DataStore
 from voice_agent import KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
 
-TURNS = [
-    "Haan ji, main hi bol raha hoon, Modern Kirana Store.",
-    "Haan bolo, do minute hai.",
-    "Set Wet deo 4 piece de do.",
-    "Bas itna hi.",
-    "Haan, confirm kar do.",
-]
+SCENARIOS = {
+    "order": [
+        "Haan ji, main hi bol raha hoon, Modern Kirana Store.",
+        "Haan bolo, do minute hai.",
+        "Set Wet deo 4 piece de do.",
+        "Bas itna hi.",
+        "Haan, confirm kar do.",
+    ],
+    "cancel": [  # order, confirm, then cancel: Priya must ask why before cancel_order goes through
+        "Haan ji, main hi bol raha hoon, Modern Kirana Store.",
+        "Haan bolo, do minute hai.",
+        "Set Wet deo 4 piece de do.",
+        "Bas itna hi.",
+        "Haan, confirm kar do.",
+        "Arre nahi, yeh order cancel kar do.",
+        "Abhi dukaan mein deo kaafi pada hai, bik nahi raha.",
+        "Nahi, abhi kuch nahi chahiye.",
+        "Agle mahine call karna, aur naye scheme ho to batana.",
+    ],
+}
+TURNS = SCENARIOS["order"]
 
 
-async def main(rid: str, model: str) -> None:
+async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
     session = CallSession(DataStore(), rid)
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
@@ -36,7 +50,7 @@ async def main(rid: str, model: str) -> None:
     print(f"Connecting to {model} ...")
     async with client.aio.live.connect(model=model, config=config) as live:
         print("Connected.\n")
-        for turn in [KICKOFF] + TURNS:
+        for turn in [KICKOFF] + turns:
             if turn != KICKOFF:
                 session.note_user_turn()
                 console_events("user_transcript", {"text": turn})
@@ -71,12 +85,13 @@ async def main(rid: str, model: str) -> None:
             if session.ended:
                 break
     print("\nCall log:", json.dumps(session.close(), ensure_ascii=False))
-    print("Order:", session.order_id)
+    print("Order:", session.order_id, "| outcome:", session.outcome)
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--retailer", default="R002")
     ap.add_argument("--model", default=LIVE_MODEL)
+    ap.add_argument("--scenario", choices=sorted(SCENARIOS), default="order")
     a = ap.parse_args()
-    asyncio.run(main(a.retailer, a.model))
+    asyncio.run(main(a.retailer, a.model, SCENARIOS[a.scenario]))
