@@ -396,6 +396,9 @@ class CallSession:
     outcome: str | None = None
     order_id: str | None = None
     placed_order: dict | None = None
+    user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
+    pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
+    _logged: bool = False
     events: list[dict] = field(default_factory=list)
     allow_dnc: bool = False  # tests only
 
@@ -424,6 +427,10 @@ class CallSession:
         self.events.append({"t": datetime.now().isoformat(timespec="seconds"), "tool": name,
                             "args": args, "result": res})
         return res
+
+    def note_user_turn(self) -> None:
+        """Called by the runtime (voice/text) whenever the retailer says something."""
+        self.user_turns += 1
 
     def _need_verified(self) -> dict | None:
         if self.verified is not True:
@@ -698,10 +705,28 @@ class CallSession:
         cat = str(reason_category).upper().strip()
         if cat not in CANCEL_REASONS:
             return {"ok": False, "error": "bad_reason_category", "allowed": sorted(CANCEL_REASONS)}
+        # Two-step guard: the first call only registers the request. The cancellation happens on a later call,
+        # after the retailer has spoken again (answered "why"), so the agent cannot skip the questions.
+        if self.pending_cancel is None:
+            self.pending_cancel = {"user_turn": self.user_turns, "at": datetime.now().isoformat(timespec="seconds")}
+            return {"ok": False, "error": "ask_reason_first", "cancel_registered": True,
+                    "message": "Not cancelled yet. First acknowledge warmly and ask ONE gentle question about why they "
+                               "want to cancel. Offer one fix if the reason is fixable. If they still want to cancel, "
+                               "ask what Marico could do better. Then call cancel_order again with their reason in "
+                               "details and their suggestion in improvement_suggestion."}
+        if self.user_turns <= self.pending_cancel["user_turn"]:
+            return {"ok": False, "error": "wait_for_retailer_answer",
+                    "message": "The retailer has not answered since you asked. Ask why, wait for the answer, then call again."}
+        if cat != "NOT_SHARED" and not str(details).strip():
+            return {"ok": False, "error": "details_required",
+                    "message": "Put the retailer's reason, in their words, in details. Use NOT_SHARED only if they "
+                               "declined to say why."}
         now = datetime.now().isoformat(timespec="seconds")
         rec = {"id": "CAN-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "reason_category": cat, "details": details,
                "improvement_suggestion": improvement_suggestion, "at": now}
+        rec["asked_at_turn"], rec["answered_by_turn"] = self.pending_cancel["user_turn"], self.user_turns
+        self.pending_cancel = None
         if self.order_id and self.placed_order:
             for line in self.placed_order["lines"]:  # give the stock back to the distributor snapshot
                 self.store.decrement_stock(self.retailer_id, line["sku_id"], -int(line["qty"]))
@@ -787,14 +812,17 @@ class CallSession:
         self.outcome = outcome
 
     def close(self, outcome: str | None = None) -> dict:
-        """Called by the agent runtime when the conversation ends (not an LLM tool)."""
+        """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
+        if self._logged:
+            return {"call_id": self.call_id, "outcome": self.outcome, "already_logged": True}
+        self._logged = True
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True
         rec = {"call_id": self.call_id, "retailer_id": self.retailer_id, "language": self.language,
                "started_at": self.started_at, "ended_at": datetime.now().isoformat(timespec="seconds"),
                "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
-               "tool_calls": len(self.events), "unclear_count": self.unclear_count}
+               "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns}
         self.store.append_jsonl("call_log", rec)
         return rec
 
@@ -841,8 +869,9 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                                              "UNCLEAR_INPUT", "LANGUAGE_MISMATCH"]},
          "details": {"type": "string"}}, "required": ["type"]}},
     {"name": "cancel_order",
-     "description": "Retailer wants to cancel the whole order (before or after confirming). Call only after asking why "
-                    "once and offering one fix. Records the reason and their suggestion for doing better.",
+     "description": "Retailer wants to cancel the whole order (before or after confirming). Two steps: the first call "
+                    "registers the request and tells you to ask why; call again after the retailer has answered. "
+                    "Records the reason and their suggestion for doing better.",
      "parameters": {"type": "object", "properties": {
          "reason_category": {"type": "string", "enum": ["ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER",
                                                         "DELIVERY_ISSUE", "CASH_FLOW", "WRONG_ITEMS_OR_QTY",

@@ -112,6 +112,8 @@ CANCELLATION ("cancel kar do", "order nahi chahiye", "rehne do", before OR after
 4. If they still want to cancel, ask ONE short question: "Aage ke liye hum kya behtar kar sakte hain?"
 5. Call cancel_order with the closest reason_category, their words in details, and their answer to step 4 in
    improvement_suggestion. If they don't want to explain, respect it and use NOT_SHARED.
+   The FIRST cancel_order call never cancels: it answers ask_reason_first. That is your cue to ask why. Only call
+   it again after the retailer has actually answered.
 6. Confirm in one line that it is cancelled, thank them for the feedback, and close politely.
 If they only want to drop one item, that is update_cart remove, not cancel_order.
 """
@@ -176,6 +178,8 @@ class TextAgent:
 
     def respond(self, retailer_text: str) -> str:
         t = self.types
+        if retailer_text != KICKOFF:
+            self.session.note_user_turn()
         self.history.append(t.Content(role="user", parts=[t.Part(text=retailer_text)]))
         spoken: list[str] = []
         for _ in range(MAX_TOOL_STEPS):
@@ -207,20 +211,22 @@ def run_text(rid: str, model: str) -> None:
     print(f"── Text call to {rid} {session.brief['public']['retailer_name']} "
           f"({session.brief['public']['language']}) via {model}. Type /quit to hang up.\n")
     agent = TextAgent(session, model=model, on_event=console_events)
-    agent.opening()
-    while not session.ended:
-        try:
-            line = input("Retailer: ").strip()
-        except (EOFError, KeyboardInterrupt):
-            break
-        if not line:
-            continue
-        if line in {"/quit", "/hangup"}:
-            break
-        agent.respond(line)
-        if session.outcome and not session.ended:
-            print("    (call outcome so far: " + session.outcome + ". Keep talking, or /quit to hang up.)")
-    print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+    try:
+        agent.opening()
+        while not session.ended:
+            try:
+                line = input("Retailer: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not line:
+                continue
+            if line in {"/quit", "/hangup"}:
+                break
+            agent.respond(line)
+            if session.outcome and not session.ended:
+                print("    (call outcome so far: " + session.outcome + ". Keep talking, or /quit to hang up.)")
+    finally:  # the call is always logged, even on Ctrl+C or an API error
+        print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -250,74 +256,81 @@ async def run_voice(rid: str, model: str) -> None:
     def mic_cb(indata, frames, t, status):
         loop.call_soon_threadsafe(mic_q.put_nowait, bytes(indata))
 
-    async with client.aio.live.connect(model=model, config=config) as live:
-        await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=KICKOFF)]),
-                                       turn_complete=True)
+    try:
+        async with client.aio.live.connect(model=model, config=config) as live:
+            await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=KICKOFF)]),
+                                           turn_complete=True)
 
-        async def send_mic():
-            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=mic_cb):
+            async def send_mic():
+                with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=mic_cb):
+                    while True:
+                        chunk = await mic_q.get()
+                        await live.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
+
+            async def play():
+                with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
+                    while True:
+                        data = await playback.get()
+                        await asyncio.to_thread(out.write, data)
+
+            async def receive():
+                user_buf, agent_buf = [], []
+                counted = False  # one retailer turn per utterance
                 while True:
-                    chunk = await mic_q.get()
-                    await live.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
+                    async for msg in live.receive():
+                        sc = msg.server_content
+                        if sc:
+                            if sc.interrupted:  # barge-in: drop queued audio
+                                while not playback.empty():
+                                    playback.get_nowait()
+                            if sc.input_transcription and sc.input_transcription.text:
+                                user_buf.append(sc.input_transcription.text)
+                                hangup_at[0] = None
+                                if not counted:
+                                    session.note_user_turn()
+                                    counted = True
+                            if sc.output_transcription and sc.output_transcription.text:
+                                agent_buf.append(sc.output_transcription.text)
+                            if sc.model_turn:
+                                for p in sc.model_turn.parts or []:
+                                    if p.inline_data and p.inline_data.data:
+                                        playback.put_nowait(p.inline_data.data)
+                            if sc.turn_complete:
+                                if user_buf:
+                                    console_events("user_transcript", {"text": "".join(user_buf).strip()})
+                                if agent_buf:
+                                    console_events("agent_transcript", {"text": "".join(agent_buf).strip()})
+                                user_buf, agent_buf = [], []
+                                counted = False
+                                if session.ended:
+                                    done.set()
+                                    return
+                                if session.outcome:  # order placed / cancelled / callback: wait briefly, then hang up
+                                    hangup_at[0] = loop.time() + 8
+                        if msg.tool_call:
+                            responses = []
+                            for fc in msg.tool_call.function_calls or []:
+                                args = dict(fc.args or {})
+                                result = session.call_tool(fc.name, args)
+                                console_events("tool", {"name": fc.name, "args": args, "result": result})
+                                responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
+                            await live.send_tool_response(function_responses=responses)
 
-        async def play():
-            with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
-                while True:
-                    data = await playback.get()
-                    await asyncio.to_thread(out.write, data)
+            async def watchdog():
+                while not done.is_set():
+                    await asyncio.sleep(0.5)
+                    if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
+                        done.set()
 
-        async def receive():
-            user_buf, agent_buf = [], []
-            while True:
-                async for msg in live.receive():
-                    sc = msg.server_content
-                    if sc:
-                        if sc.interrupted:  # barge-in: drop queued audio
-                            while not playback.empty():
-                                playback.get_nowait()
-                        if sc.input_transcription and sc.input_transcription.text:
-                            user_buf.append(sc.input_transcription.text)
-                            hangup_at[0] = None
-                        if sc.output_transcription and sc.output_transcription.text:
-                            agent_buf.append(sc.output_transcription.text)
-                        if sc.model_turn:
-                            for p in sc.model_turn.parts or []:
-                                if p.inline_data and p.inline_data.data:
-                                    playback.put_nowait(p.inline_data.data)
-                        if sc.turn_complete:
-                            if user_buf:
-                                console_events("user_transcript", {"text": "".join(user_buf).strip()})
-                            if agent_buf:
-                                console_events("agent_transcript", {"text": "".join(agent_buf).strip()})
-                            user_buf, agent_buf = [], []
-                            if session.ended:
-                                done.set()
-                                return
-                            if session.outcome:  # order placed / cancelled / callback: wait briefly, then hang up
-                                hangup_at[0] = loop.time() + 8
-                    if msg.tool_call:
-                        responses = []
-                        for fc in msg.tool_call.function_calls or []:
-                            args = dict(fc.args or {})
-                            result = session.call_tool(fc.name, args)
-                            console_events("tool", {"name": fc.name, "args": args, "result": result})
-                            responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
-                        await live.send_tool_response(function_responses=responses)
-
-        async def watchdog():
-            while not done.is_set():
-                await asyncio.sleep(0.5)
-                if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
-                    done.set()
-
-        tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
-        try:
-            await done.wait()
-            await asyncio.sleep(2)  # let the goodbye finish playing
-        finally:
-            for t in tasks:
-                t.cancel()
-    print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+            tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
+            try:
+                await done.wait()
+                await asyncio.sleep(2)  # let the goodbye finish playing
+            finally:
+                for t in tasks:
+                    t.cancel()
+    finally:  # always log the call, including Ctrl+C hang-ups
+        print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
 
 
 # ─────────────────────────────────────────────────────────────────────────────

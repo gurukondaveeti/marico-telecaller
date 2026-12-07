@@ -38,6 +38,7 @@ async def main(rid: str, model: str) -> None:
         print("Connected.\n")
         for turn in [KICKOFF] + TURNS:
             if turn != KICKOFF:
+                session.note_user_turn()
                 console_events("user_transcript", {"text": turn})
             await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=turn)]),
                                            turn_complete=True)

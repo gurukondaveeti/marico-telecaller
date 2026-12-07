@@ -181,6 +181,36 @@ def test_cs17_confirm_requires_fresh_readback(store):
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
 
 
+def _cancel(s, args):
+    """Retailer says cancel -> agent asks why -> retailer answers -> agent cancels."""
+    s.note_user_turn()                                         # "order cancel kar do"
+    first = s.call_tool("cancel_order", args)
+    assert first["error"] == "ask_reason_first" and not first["ok"]
+    s.note_user_turn()                                         # retailer answers why
+    return s.call_tool("cancel_order", args)
+
+
+def test_cancel_cannot_skip_asking_why(store):
+    s, sku = _placed(store)
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    s.note_user_turn()
+    assert s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})["error"] == "ask_reason_first"
+    # agent calls again in the same breath, without the retailer speaking
+    assert s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})["error"] == "wait_for_retailer_answer"
+    assert s.outcome == "ORDER_PLACED"                         # still placed
+    s.note_user_turn()
+    assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["error"] == "details_required"
+    r = s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})   # retailer declined to say
+    assert r["ok"] and s.outcome == "ORDER_CANCELLED"
+
+
+def test_call_log_written_once(store, tmp_path):
+    s = session(store)
+    s.close()
+    assert s.close().get("already_logged")
+    assert len((tmp_path / "call_log.jsonl").read_text().splitlines()) == 1
+
+
 def _placed(store):
     s = session(store)
     sku = in_stock_sku(store, "R002", 10)
@@ -193,8 +223,8 @@ def test_cancel_before_confirmation_logs_reason(store, tmp_path):
     s = session(store)
     sku = in_stock_sku(store, "R002")["SKU_ID"]
     s.call_tool("update_cart", {"sku_id": sku, "qty": 2, "action": "add"})
-    r = s.call_tool("cancel_order", {"reason_category": "ENOUGH_STOCK", "details": "abhi maal pada hai",
-                                     "improvement_suggestion": "call after 15 days"})
+    r = _cancel(s, {"reason_category": "ENOUGH_STOCK", "details": "abhi maal pada hai",
+                    "improvement_suggestion": "call after 15 days"})
     assert r["ok"] and r["stage"] == "BEFORE_CONFIRMATION" and not s.cart
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "empty_cart"
     log = (tmp_path / "cancellations.jsonl").read_text()
@@ -208,7 +238,7 @@ def test_cancel_after_confirmation_restores_stock(store, tmp_path):
     assert store.stock("R002", sku["SKU_ID"]) == before - 3
     assert s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 5, "action": "update"})["error"] == "order_already_placed"
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "order_already_placed"
-    r = s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH", "details": "rate zyada hai"})
+    r = _cancel(s, {"reason_category": "PRICE_TOO_HIGH", "details": "rate zyada hai"})
     assert r["ok"] and r["stage"] == "AFTER_CONFIRMATION" and s.outcome == "ORDER_CANCELLED"
     assert store.stock("R002", sku["SKU_ID"]) == before
     order = json.loads((tmp_path / "orders" / (s.order_id + ".json")).read_text())
