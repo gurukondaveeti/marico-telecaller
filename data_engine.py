@@ -227,7 +227,7 @@ class DataStore:
         d = self.out_dir / sub
         d.mkdir(parents=True, exist_ok=True)
         p = d / f"{name}.json"
-        p.write_text(json.dumps(obj, indent=2, ensure_ascii=False))
+        p.write_text(json.dumps(obj, indent=2, ensure_ascii=False), encoding="utf-8")  # Windows default is cp1252
         return p
 
     def append_jsonl(self, name: str, obj: dict) -> None:
@@ -721,6 +721,10 @@ class CallSession:
             return {"ok": False, "error": "details_required",
                     "message": "Put the retailer's reason, in their words, in details. Use NOT_SHARED only if they "
                                "declined to say why."}
+        if not str(improvement_suggestion).strip():
+            return {"ok": False, "error": "improvement_question_required",
+                    "message": "Before cancelling, ask once: what could Marico do better so they would order? Put "
+                               "their answer in improvement_suggestion (write 'declined' if they would not say)."}
         now = datetime.now().isoformat(timespec="seconds")
         rec = {"id": "CAN-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "reason_category": cat, "details": details,
@@ -728,11 +732,12 @@ class CallSession:
         rec["asked_at_turn"], rec["answered_by_turn"] = self.pending_cancel["user_turn"], self.user_turns
         self.pending_cancel = None
         if self.order_id and self.placed_order:
-            for line in self.placed_order["lines"]:  # give the stock back to the distributor snapshot
+            cancelled = {**self.placed_order, "confirmation_status": "CANCELLED", "cancelled_at": now,
+                         "cancel_reason": cat, "cancel_details": details}
+            self.store.write_json("orders", self.order_id, cancelled)  # file first, then stock
+            self.placed_order = cancelled
+            for line in cancelled["lines"]:  # give the stock back to the distributor snapshot
                 self.store.decrement_stock(self.retailer_id, line["sku_id"], -int(line["qty"]))
-            self.placed_order.update({"confirmation_status": "CANCELLED", "cancelled_at": now,
-                                      "cancel_reason": cat, "cancel_details": details})
-            self.store.write_json("orders", self.order_id, self.placed_order)
             rec.update({"stage": "AFTER_CONFIRMATION", "order_id": self.order_id,
                         "value_lost_inr": self.placed_order["total_value_inr"]})
             self.outcome = "ORDER_CANCELLED"

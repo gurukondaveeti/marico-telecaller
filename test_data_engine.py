@@ -200,7 +200,8 @@ def test_cancel_cannot_skip_asking_why(store):
     assert s.outcome == "ORDER_PLACED"                         # still placed
     s.note_user_turn()
     assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["error"] == "details_required"
-    r = s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})   # retailer declined to say
+    assert s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})["error"] == "improvement_question_required"
+    r = s.call_tool("cancel_order", {"reason_category": "NOT_SHARED", "improvement_suggestion": "declined"})
     assert r["ok"] and s.outcome == "ORDER_CANCELLED"
 
 
@@ -227,7 +228,7 @@ def test_cancel_before_confirmation_logs_reason(store, tmp_path):
                     "improvement_suggestion": "call after 15 days"})
     assert r["ok"] and r["stage"] == "BEFORE_CONFIRMATION" and not s.cart
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "empty_cart"
-    log = (tmp_path / "cancellations.jsonl").read_text()
+    log = (tmp_path / "cancellations.jsonl").read_text(encoding="utf-8")
     assert "ENOUGH_STOCK" in log and "15 days" in log
 
 
@@ -238,11 +239,13 @@ def test_cancel_after_confirmation_restores_stock(store, tmp_path):
     assert store.stock("R002", sku["SKU_ID"]) == before - 3
     assert s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 5, "action": "update"})["error"] == "order_already_placed"
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "order_already_placed"
-    r = _cancel(s, {"reason_category": "PRICE_TOO_HIGH", "details": "rate zyada hai"})
+    r = _cancel(s, {"reason_category": "PRICE_TOO_HIGH", "details": "रेट ज़्यादा है",   # Hindi script must save
+                    "improvement_suggestion": "scheme ho to batana"})
     assert r["ok"] and r["stage"] == "AFTER_CONFIRMATION" and s.outcome == "ORDER_CANCELLED"
     assert store.stock("R002", sku["SKU_ID"]) == before
-    order = json.loads((tmp_path / "orders" / (s.order_id + ".json")).read_text())
+    order = json.loads((tmp_path / "orders" / (s.order_id + ".json")).read_text(encoding="utf-8"))
     assert order["confirmation_status"] == "CANCELLED" and order["cancel_reason"] == "PRICE_TOO_HIGH"
+    assert order["cancel_details"] == "रेट ज़्यादा है"
 
 
 def test_cancel_rejects_unknown_reason(store):

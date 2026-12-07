@@ -113,7 +113,8 @@ CANCELLATION ("cancel kar do", "order nahi chahiye", "rehne do", before OR after
 5. Call cancel_order with the closest reason_category, their words in details, and their answer to step 4 in
    improvement_suggestion. If they don't want to explain, respect it and use NOT_SHARED.
    The FIRST cancel_order call never cancels: it answers ask_reason_first. That is your cue to ask why. Only call
-   it again after the retailer has actually answered.
+   it again after the retailer has actually answered. Ask each question once per turn; never repeat a sentence.
+   Write details and improvement_suggestion in Roman script (Hinglish), not Devanagari.
 6. Confirm in one line that it is cancelled, thank them for the feedback, and close politely.
 If they only want to drop one item, that is update_cart remove, not cancel_order.
 """
