@@ -399,6 +399,7 @@ class CallSession:
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
+    completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
     _logged: bool = False
     events: list[dict] = field(default_factory=list)
     allow_dnc: bool = False  # tests only
@@ -781,13 +782,19 @@ class CallSession:
             if not self.outcome:
                 self.outcome = "NO_ORDER"
         self.store.append_jsonl("cancellations", rec)
+        self.completed_cancel = {"id": rec["id"], "turn": self.user_turns, "has_improvement": bool(improvement.strip())}
         msg = {"AFTER_CONFIRMATION": "The order is cancelled and will not go to the distributor.",
                "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
                "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
                                    "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
-        return {"ok": True, "status": "cancelled", **rec, "message": msg,
-                "instruction": "Now confirm in one line that it is cancelled, thank them for the feedback. If you "
-                               "promise a callback, call schedule_callback. Never promise schemes. Close politely."}
+        if improvement.strip() or auto:
+            instr = ("Now confirm in one line that it is cancelled and thank them for the feedback. If you promise a "
+                     "callback, call schedule_callback. Never mention schemes. Close politely.")
+        else:
+            instr = ("Confirm in one line that it is cancelled, then ask exactly once: 'Aage ke liye hum kya behtar "
+                     "kar sakte hain?' (in their language) and listen. Their answer is recorded automatically. Then "
+                     "thank them and close. If you promise a callback, call schedule_callback. Never mention schemes.")
+        return {"ok": True, "status": "cancelled", **rec, "message": msg, "instruction": instr}
 
     # ── Tool 6 ──────────────────────────────────────────────────────────────
     def schedule_callback(self, preferred_time: str, reason: str = "") -> dict:
@@ -852,6 +859,14 @@ class CallSession:
         self._logged = True
         if self.pending_cancel and self.verified:  # retailer asked to cancel; the agent never completed it
             self._complete_cancel("NOT_CAPTURED", "", "", auto=True)
+        if self.completed_cancel and not self.completed_cancel["has_improvement"]:
+            words = self._retailer_words_since(self.completed_cancel["turn"])
+            if words:  # what the retailer said after the cancel, i.e. their answer to "what could we do better"
+                self.store.append_jsonl("cancellations", {"type": "FEEDBACK_AFTER_CANCEL",
+                                                          "cancel_id": self.completed_cancel["id"],
+                                                          "call_id": self.call_id, "retailer_id": self.retailer_id,
+                                                          "retailer_words": words,
+                                                          "at": datetime.now().isoformat(timespec="seconds")})
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True

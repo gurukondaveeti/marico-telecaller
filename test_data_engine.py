@@ -216,6 +216,17 @@ def test_changed_mind_keeps_order(store, tmp_path):
     assert s.placed_order["confirmation_status"] == "CONFIRMED"
 
 
+def test_feedback_after_cancel_is_captured(store, tmp_path):
+    s, sku = _placed(store)
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    r = _cancel(s, {"reason_category": "ENOUGH_STOCK", "details": "maal pada hai"})
+    assert "behtar" in r["instruction"]                       # agent is told to ask the improvement question
+    s.note_user_turn("chhote pack laao, aur credit 15 din ka do")
+    s.close()
+    last = json.loads((tmp_path / "cancellations.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert last["type"] == "FEEDBACK_AFTER_CANCEL" and "chhote pack" in last["retailer_words"]
+
+
 def test_unfinished_cancel_completed_at_hang_up(store, tmp_path):
     s, sku = _placed(store)
     before = store.stock("R002", sku["SKU_ID"])
