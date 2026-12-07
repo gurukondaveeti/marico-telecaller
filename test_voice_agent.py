@@ -72,3 +72,9 @@ def test_model_cannot_skip_readback(tmp_path):
     a.respond("2 Set Wet deo, confirm kar do")
     assert s.order_id is None and s.events[-1]["result"]["error"] == "readback_required"
 
+
+
+def test_prompt_follows_every_language_switch(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
+    assert "MOST RECENT sentence" in p and "Telugu" in p
+    assert "Do not wait for them" in p and "EXAMPLES of tone only" in p

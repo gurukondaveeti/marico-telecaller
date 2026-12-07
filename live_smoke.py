@@ -34,6 +34,14 @@ SCENARIOS = {
         "Nahi, abhi kuch nahi chahiye.",
         "Agle mahine call karna, aur naye scheme ho to batana.",
     ],
+    "switch": [  # starts in Hindi, switches to Telugu mid-call, then English: Priya must follow every switch
+        "Haan ji, main hi bol raha hoon, Modern Kirana Store.",
+        "Haan bolo, do minute hai.",
+        "సెట్ వెట్ డియో నాలుగు పీసులు కావాలి.",
+        "ఇంతే, ఇంకేమీ వద్దు.",
+        "సరే, కన్ఫర్మ్ చేయండి.",
+        "Okay, thank you. When will it be delivered?",
+    ],
 }
 TURNS = SCENARIOS["order"]
 REPLY_TIMEOUT_S = 25
