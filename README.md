@@ -11,3 +11,6 @@ Step 1 done: `data_engine.py` = Layer 0 (data + outputs), Layer 1 (decision engi
 - `CallSession(store, rid)`: refuses DNC retailers. `call_tool(name, args)` dispatches the 8 tools; `TOOL_SCHEMAS` are ready for Gemini function declarations. `close()` writes the call log.
 
 Guardrails: identity gate (CS15), stock at mapped distributor only, billing price only, unit gate (box/case/peti never converted, CS07; litres only for litre packs; dozen = 12), add-on-existing blocked so 10 -> 15 is an update not 25 (CS04), stock cap with available qty + alternatives (CS03/CS13), cross-sell revealed only after the first cart line and only once, confirm requires a read-back of the latest cart (CS17), second UNCLEAR_INPUT escalates (CS18), DNC persisted (CS16).
+
+Step 3: `scenario_harness.py` runs the 19 Call_Scenarios against the agent with a simulated retailer and writes a
+pass/fail report (`outputs/harness/<run>/report.md`). See NEXT_STEPS.md for commands.

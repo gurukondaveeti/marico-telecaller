@@ -10,8 +10,17 @@ Needs from guru: the exact Live model ID you can access (gemini-3.8-live is the 
 4. Text mode with the same tools and prompt (typing instead of mic), the demo fallback and the test harness's engine.
 5. Smoke test in Hindi, Hinglish, Tamil and one Assamese retailer.
 
-## Step 3: test_scenarios.py
-Simulated retailer (an LLM playing each of the 19 Call_Scenarios) talks to the agent in text mode; asserts Pass_Criteria from the tool log and outputs (no order on CS02/CS09, 15 not 10 on CS04, etc.). Tighten the prompt until 19/19.
+## Step 3: scenario_harness.py (built)
+An LLM plays the retailer for each of the 19 Call_Scenarios and talks to the real agent in text mode (same prompt,
+tools, cart and gates). Each call is graded on facts: scenario checks from Pass_Criteria, universal rules (stock,
+billing price, read-back then wait for yes), a said-vs-did honesty check, and an optional LLM judge.
+
+    python scenario_harness.py --list                 # which retailer/SKU each scenario uses (no API calls)
+    python scenario_harness.py --only CS01,CS04 -v    # try two first, watching the conversation
+    python scenario_harness.py                        # all 19 -> outputs/harness/<run>/report.md
+    python -m pytest -q test_scenario_harness.py      # offline tests of the harness itself
+
+Next: run all 19, then tighten the prompt until 19/19.
 
 ## Step 4: ui.py + deliverables
 FastAPI page with 3 panels (transcript, live cart + billing total, tool calls / guardrail triggers). Write-ups: architecture, business logic (when/what/how much/cross-sell/escalate), impact, 5-lakh scale roadmap, production roadmap, data-quality notes.

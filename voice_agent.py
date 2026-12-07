@@ -268,6 +268,7 @@ class TextAgent:
                 parts.append(t.Part.from_function_response(name=fc.name, response=result))
             self.history.append(t.Content(role="user", parts=parts))
         reply = " ".join(spoken).strip()
+        self.session.note_agent_text(reply)  # keeps the saved transcript complete in text mode too
         self.on_event("agent_transcript", {"text": reply})
         return reply
 
