@@ -35,6 +35,43 @@ DEFAULT_OUT = HERE / "outputs"
 SHEETS = ["Retailer_Master", "Product_Master", "Purchase_History",
           "Distributor_Inventory", "Retailer_Preferences", "Call_Scenarios"]
 
+# Script of a transcript -> language. Used to follow a retailer who switches language mid-call.
+SCRIPT_RANGES = [
+    (0x0900, 0x097F, "Hindi"),      # Devanagari (Marathi if that is the retailer's language)
+    (0x0980, 0x09FF, "Bengali"),    # Bengali script (Assamese if that is the retailer's language)
+    (0x0A00, 0x0A7F, "Punjabi"),
+    (0x0A80, 0x0AFF, "Gujarati"),
+    (0x0B00, 0x0B7F, "Odia"),
+    (0x0B80, 0x0BFF, "Tamil"),
+    (0x0C00, 0x0C7F, "Telugu"),
+    (0x0C80, 0x0CFF, "Kannada"),
+    (0x0D00, 0x0D7F, "Malayalam"),
+]
+SHARED_SCRIPT = {("Hindi", "Marathi"): "Marathi", ("Bengali", "Assamese"): "Assamese"}
+
+
+def detect_script_language(text: str, home_language: str | None = None, min_letters: int = 4) -> str | None:
+    """Language implied by the dominant Indic script in `text`, or None (Latin / too short / mixed).
+    Latin text is ambiguous (English or romanised Hindi), so it is left to the model."""
+    counts: dict[str, int] = {}
+    letters = 0
+    for ch in text:
+        if not ch.isalpha():
+            continue
+        letters += 1
+        cp = ord(ch)
+        for lo, hi, lang in SCRIPT_RANGES:
+            if lo <= cp <= hi:
+                counts[lang] = counts.get(lang, 0) + 1
+                break
+    if not counts:
+        return None
+    lang, n = max(counts.items(), key=lambda kv: kv[1])
+    if n < min_letters or n < 0.6 * letters:
+        return None
+    return SHARED_SCRIPT.get((lang, home_language), lang)
+
+
 # Languages Gemini Live handles directly (tier 1) vs. long-tail routed elsewhere (tier 2).
 TIER2_LANGUAGES = {"Assamese"}
 
@@ -398,6 +435,8 @@ class CallSession:
     placed_order: dict | None = None
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
+    agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
+    language_switches: list = field(default_factory=list)
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
     _logged: bool = False
@@ -434,6 +473,20 @@ class CallSession:
         """Called by the runtime (voice/text) whenever the retailer starts a new utterance."""
         self.user_turns += 1
         self.user_texts.append((self.user_turns, text))
+
+    def note_agent_text(self, text: str) -> None:
+        if text.strip():
+            self.agent_texts.append((self.user_turns, text.strip()))
+
+    def observe_language(self, text: str) -> str | None:
+        """Update the call language from what the retailer said. Returns the new language if it changed."""
+        lang = detect_script_language(text, self.brief["public"]["language"])
+        if lang and lang != self.language:
+            self.language_switches.append({"turn": self.user_turns, "from": self.language, "to": lang,
+                                           "at": datetime.now().isoformat(timespec="seconds")})
+            self.language = lang
+            return lang
+        return None
 
     def add_user_text(self, chunk: str) -> None:
         """Voice transcripts arrive in pieces: extend the current retailer turn."""
@@ -873,8 +926,14 @@ class CallSession:
         rec = {"call_id": self.call_id, "retailer_id": self.retailer_id, "language": self.language,
                "started_at": self.started_at, "ended_at": datetime.now().isoformat(timespec="seconds"),
                "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
-               "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns}
+               "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
+               "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches}
         self.store.append_jsonl("call_log", rec)
+        turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
+                       [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
+                       key=lambda x: (x["turn"], x["speaker"] == "agent"))
+        self.store.write_json("transcripts", self.call_id, {**rec, "turns": turns,
+                                                             "tool_calls_detail": self.events})
         return rec
 
 

@@ -315,3 +315,26 @@ def test_cross_sell_only_after_first_line_and_once(store):
     assert "cross_sell_hint" in first
     s.call_tool("update_cart", {"sku_id": sku, "qty": 2, "action": "update"})
     assert "cross_sell_hint" not in s.events[-1]["result"]
+
+
+def test_detect_script_language():
+    from data_engine import detect_script_language as d
+    assert d("నాకు సెట్ వెట్ డియో నాలుగు కావాలి") == "Telugu"
+    assert d("मुझे चार सेट वेट चाहिए") == "Hindi"
+    assert d("मला चार सेट वेट हवे", home_language="Marathi") == "Marathi"
+    assert d("எனக்கு நான்கு வேண்டும்") == "Tamil"
+    assert d("Set Wet 4 piece de do") is None          # Latin: left to the model
+    assert d("ok") is None
+
+
+def test_language_switch_tracked_and_transcript_saved(store, tmp_path):
+    s = session(store)
+    assert s.language == "Hindi"
+    s.note_user_turn("నాకు సెట్ వెట్ డియో నాలుగు కావాలి")
+    assert s.observe_language("నాకు సెట్ వెట్ డియో నాలుగు కావాలి") == "Telugu"
+    assert s.observe_language("నాలుగు చాలు") is None   # no change
+    s.note_agent_text("సరే అండి")
+    rec = s.close()
+    assert rec["language"] == "Telugu" and rec["language_switches"][0]["to"] == "Telugu"
+    t = json.loads((tmp_path / "transcripts" / (s.call_id + ".json")).read_text(encoding="utf-8"))
+    assert [x["speaker"] for x in t["turns"]] == ["retailer", "agent"]
