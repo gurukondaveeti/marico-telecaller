@@ -98,3 +98,48 @@ def test_text_mode_tells_model_about_switch(tmp_path):
     a.respond("సెట్ వెట్ డియో నాలుగు పీసులు కావాలి.")
     sent = client.models.calls[-1].parts[0].text
     assert sent.startswith("[Note: the retailer is now speaking Telugu.")
+
+
+def test_claim_detector_multilingual():
+    from data_engine import agent_claims
+    assert agent_claims("I have now confirmed your order for 4 pieces.") == {"confirmed"}
+    assert agent_claims("Aapka order confirm ho gaya hai!") == {"confirmed"}
+    assert agent_claims("మీ ఆర్డర్ కన్ఫర్మ్ అయిపోయింది!") == {"confirmed"}
+    assert agent_claims("Aapka order cancel ho gaya hai.") == {"cancelled"}
+    assert agent_claims("Kya main yeh order confirm kar doon?") == set()      # a question is not a claim
+    assert agent_claims("ఈ ఆర్డర్ని కన్ఫర్మ్ చేయమంటారా?") == set()
+
+
+def test_blocked_confirm_says_not_placed(tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})   # no read-back yet
+    assert r["error"] == "readback_required" and "NOT PLACED" in r["NOT_DONE"]
+
+
+def test_false_confirmation_is_corrected_in_text_mode(tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    script = [
+        _resp(fc("confirm_and_submit_order", retailer_said_yes=True)),        # blocked: readback_required
+        _resp(types.Part(text="I have now confirmed your order. Thank you!")),  # the lie
+        _resp(types.Part(text="Sorry ji, the order is not placed yet. Let me read it back first.")),
+    ]
+    events = []
+    a = TextAgent(s, client=FakeClient(script), model="fake", on_event=lambda k, d: events.append((k, d)))
+    reply = a.respond("Okay confirm it")
+    assert s.order_id is None
+    assert any(k == "correction" for k, d in events)
+    assert "not placed" in reply
+    assert len(s.claim_corrections) == 1 and s.close()["claim_corrections"]
+
+
+def test_true_confirmation_is_not_flagged(tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    s.call_tool("get_cart_summary")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    assert s.check_agent_claims("Aapka order confirm ho gaya hai!") is None

@@ -437,6 +437,7 @@ class CallSession:
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
     language_switches: list = field(default_factory=list)
+    claim_corrections: list = field(default_factory=list)  # times the agent claimed something the tools say is false
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
     _logged: bool = False
@@ -465,9 +466,37 @@ class CallSession:
                 res = fn(**args)
             except TypeError as e:
                 res = {"ok": False, "error": "bad_arguments", "message": str(e)}
+        if not res.get("ok"):
+            # Spell it out: models tend to narrate the intended outcome even when the tool refused.
+            res["NOT_DONE"] = NOT_DONE_NOTES.get(name, NOT_DONE_NOTES["_default"])
         self.events.append({"t": datetime.now().isoformat(timespec="seconds"), "tool": name,
                             "args": args, "result": res})
         return res
+
+    def check_agent_claims(self, text: str) -> str | None:
+        """Runtime guard (not an LLM tool): if the agent just told the retailer the order is confirmed/placed or
+        cancelled while the tools say otherwise, return a correction note to send to the model at once."""
+        claims = agent_claims(text)
+        note = None
+        if "confirmed" in claims and not (self.order_id and self.outcome == "ORDER_PLACED"):
+            if self.order_id and self.outcome in CANCELLED_OUTCOMES:
+                note = ("[System check: the order was CANCELLED, but you just said it is confirmed. Correct yourself "
+                        "now in the retailer's language: the order is cancelled.]")
+            else:
+                note = ("[System check: the order is NOT placed. confirm_and_submit_order has not succeeded, but you "
+                        "just told the retailer it is confirmed. Correct yourself now, in the retailer's language: "
+                        "apologise, say the order is not placed yet, call get_cart_summary, read every line and the "
+                        "total, and ask for a clear yes. Only after that yes call confirm_and_submit_order.]")
+        elif "cancelled" in claims and self.outcome not in CANCELLED_OUTCOMES:
+            note = ("[System check: nothing has been cancelled, but you just told the retailer it is cancelled. If they "
+                    "want to cancel, call cancel_order now (after asking why, if you have not). Otherwise correct "
+                    "yourself in the retailer's language.]")
+        if note:
+            self.claim_corrections.append({"turn": self.user_turns, "agent_text": text.strip()[:300],
+                                           "claims": sorted(claims), "order_id": self.order_id,
+                                           "outcome": self.outcome,
+                                           "at": datetime.now().isoformat(timespec="seconds")})
+        return note
 
     def note_user_turn(self, text: str = "") -> None:
         """Called by the runtime (voice/text) whenever the retailer starts a new utterance."""
@@ -927,7 +956,8 @@ class CallSession:
                "started_at": self.started_at, "ended_at": datetime.now().isoformat(timespec="seconds"),
                "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
-               "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches}
+               "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
+               "claim_corrections": self.claim_corrections}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
@@ -940,6 +970,44 @@ class CallSession:
 TOOL_NAMES = ["verify_retailer_identity", "search_sku_and_stock", "update_cart", "get_cart_summary",
               "confirm_and_submit_order", "schedule_callback", "set_do_not_call", "log_escalation_or_insight",
               "cancel_order"]
+
+CANCELLED_OUTCOMES = {"ORDER_CANCELLED", "CANCELLED_BEFORE_CONFIRM"}
+
+NOT_DONE_NOTES = {
+    "confirm_and_submit_order": "THE ORDER IS NOT PLACED. Do not tell the retailer it is confirmed or placed. Fix what "
+                                "the error says, then ask again and wait for their yes.",
+    "cancel_order": "NOTHING IS CANCELLED YET. Do not tell the retailer it is cancelled. Follow the message.",
+    "update_cart": "THE ITEM WAS NOT ADDED OR CHANGED. Do not say it was added. Tell the retailer what happened.",
+    "_default": "THIS ACTION DID NOT HAPPEN. Do not tell the retailer it is done.",
+}
+
+# Words that mean "it is done" (Hinglish / Hindi / Telugu / English). A claim needs a topic word AND a done word
+# in the same sentence, and questions ("confirm kar doon?") never count.
+_CONFIRM_TOPIC = ("confirm", "कन्फर्म", "कंफर्म", "కన్ఫర్మ్", "కన్ఫమ్", "placed", "place ho", "प्लेस",
+                  "order ho gaya", "order ho chuka", "ऑर्डर हो गया", "ఆర్డర్ అయిపోయింది", "ఆర్డర్ అయింది")
+_CANCEL_TOPIC = ("cancel", "कैंसिल", "कैंसल", "క్యాన్సిల్", "క్యాన్సల్", "కేన్సిల్", "రద్దు")
+_DONE = ("ho gaya", "ho gayi", "ho chuka", "हो गया", "हो गई", "हो चुका", "kar diya", "kar di ", "कर दिया", "कर दी",
+         "confirmed", "cancelled", "canceled", "been placed", "is placed", "is now", "have placed",
+         "అయిపోయింది", "అయింది", "చేశాను", "చేసాను", "చేసేసాను", "అయ్యింది")
+
+
+def agent_claims(text: str) -> set:
+    """{'confirmed'} / {'cancelled'} if a sentence of `text` states the order was confirmed / cancelled."""
+    import re
+    out = set()
+    for sent in re.findall(r"[^.!?।\n]+[.!?।]?", text or ""):
+        low = sent.lower().strip()
+        if not low or low.endswith("?"):
+            continue
+        done = any(d in low for d in _DONE)
+        if not done:
+            continue
+        if any(w in low for w in _CANCEL_TOPIC):
+            out.add("cancelled")
+        elif any(w in low for w in _CONFIRM_TOPIC):
+            out.add("confirmed")
+    return out
+
 
 CANCEL_REASONS = {"ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER", "DELIVERY_ISSUE", "CASH_FLOW",
                   "WRONG_ITEMS_OR_QTY", "WANTS_SCHEME_OR_DISCOUNT", "OTHER", "NOT_SHARED"}

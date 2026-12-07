@@ -13,7 +13,7 @@ import json
 from google.genai import types
 
 from data_engine import CallSession, DataStore
-from voice_agent import language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
+from voice_agent import MAX_CLAIM_CORRECTIONS, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
 
 SCENARIOS = {
     "order": [
@@ -104,6 +104,19 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                     buf.append(f"  (no reply within {REPLY_TIMEOUT_S}s)")
                 session.note_agent_text("".join(buf))
                 console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio[0]} bytes audio]"})
+                # Guard, same as voice mode: a false "confirmed"/"cancelled" claim gets corrected at once.
+                fix = session.check_agent_claims("".join(buf))
+                if fix and len(session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
+                    console_events("correction", {"note": fix})
+                    await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=fix)]),
+                                                   turn_complete=True)
+                    buf, audio = [], [0]
+                    try:
+                        await asyncio.wait_for(collect(), timeout=REPLY_TIMEOUT_S)
+                    except asyncio.TimeoutError:
+                        buf.append(f"  (no reply within {REPLY_TIMEOUT_S}s)")
+                    session.note_agent_text("".join(buf))
+                    console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio[0]} bytes audio]"})
                 if session.ended:
                     break
     finally:  # always log the call, even if the connection drops
