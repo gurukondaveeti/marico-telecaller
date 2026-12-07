@@ -30,6 +30,7 @@ from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
 MAX_TOOL_STEPS = 10
+MAX_CLAIM_CORRECTIONS = 3  # per call: stop re-prompting if the model keeps repeating a false claim
 KICKOFF = "[CALL CONNECTED. The phone was picked up and someone said: \"Hello?\"]"
 
 
@@ -104,7 +105,8 @@ HARD RULES
 - You are a woman: always use feminine verb forms in Hindi/Hinglish ("main kar rahi hoon", "check kar leti hoon",
   "bol rahi hoon"), never "raha/leta", and the feminine/first-person forms of whatever language you are speaking.
 - Never say you have added, changed or confirmed something until the tool has returned ok. Call the tool first,
-  then speak about the result. If the tool blocked it, explain that instead.
+  then speak about the result. If the tool blocked it, explain that instead. A tool result with "NOT_DONE" means
+  it did NOT happen: never say the order is confirmed, placed or cancelled unless that exact tool returned ok.
 - Ask for the two minutes BEFORE talking about their order history.
 - Call verify_retailer_identity(true) only after the person has actually said they are from the shop or are the
   owner (e.g. "haan, main hi hoon"). "Hello?" alone is NOT confirmation: ask first.
@@ -212,6 +214,8 @@ def console_events(kind: str, data: dict) -> None:
         print(f"Retailer: {data['text']}")
     elif kind == "agent_transcript":
         print(f"Agent:    {data['text']}")
+    elif kind == "correction":
+        print(f"    [93m[guard] false claim caught, agent told to correct: {data['note'][:90]}...[0m")
     elif kind == "language":
         print(f"    \033[90m[language] retailer switched to {data['lang']}\033[0m")
 
@@ -247,6 +251,18 @@ class TextAgent:
             self.session.note_user_turn(retailer_text)
             if (lang := observe_language(self.session, retailer_text)):
                 model_text = language_note(lang) + " " + retailer_text
+        reply = self._run(model_text)
+        fix = self.session.check_agent_claims(reply) if reply else None
+        if fix and len(self.session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
+            self.on_event("correction", {"note": fix})
+            reply = (reply + " " + self._run(fix)).strip()
+        self.session.note_agent_text(reply)
+        self.on_event("agent_transcript", {"text": reply})
+        return reply
+
+    def _run(self, model_text: str) -> str:
+        """One model turn: send model_text, execute tool calls until the model speaks. Returns the speech."""
+        t = self.types
         self.history.append(t.Content(role="user", parts=[t.Part(text=model_text)]))
         spoken: list[str] = []
         for _ in range(MAX_TOOL_STEPS):
@@ -267,9 +283,7 @@ class TextAgent:
                 self.on_event("tool", {"name": fc.name, "args": args, "result": result})
                 parts.append(t.Part.from_function_response(name=fc.name, response=result))
             self.history.append(t.Content(role="user", parts=parts))
-        reply = " ".join(spoken).strip()
-        self.on_event("agent_transcript", {"text": reply})
-        return reply
+        return " ".join(spoken).strip()
 
 
 def run_text(rid: str, model: str) -> None:
@@ -378,9 +392,19 @@ async def run_voice(rid: str, model: str) -> None:
                                 if agent_buf:
                                     console_events("agent_transcript", {"text": "".join(agent_buf).strip()})
                                     session.note_agent_text("".join(agent_buf))
+                                said = "".join(agent_buf)
                                 user_buf, agent_buf = [], []
                                 counted = False
                                 lang_noted = False
+                                # Guard: she must never tell the retailer something the tools say is false.
+                                fix = session.check_agent_claims(said) if said else None
+                                if fix and len(session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
+                                    console_events("correction", {"note": fix})
+                                    hangup_at[0] = None
+                                    await live.send_client_content(
+                                        turns=types.Content(role="user", parts=[types.Part(text=fix)]),
+                                        turn_complete=True)
+                                    continue
                                 if session.ended:
                                     done.set()
                                     return
