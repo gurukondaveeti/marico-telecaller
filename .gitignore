@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.log
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets (the Gemini key lives in an environment variable; never commit it)
+.env
+*.key
+
+# Runtime outputs written by the agent (orders, call logs, cancellations...)
+outputs/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+~$*.xlsx

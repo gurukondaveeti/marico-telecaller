@@ -1,0 +1,81 @@
+"""
+live_smoke.py — check the Gemini Live connection WITHOUT a mic.
+Connects to the Live model with our prompt + 8 tools, sends scripted retailer turns as text,
+prints the agent's transcribed speech and every tool call. Proves: model id, key, tool wiring.
+
+    python live_smoke.py                 # R002, default model from voice_agent.LIVE_MODEL
+    python live_smoke.py --model gemini-4-live --retailer R002
+"""
+import argparse
+import asyncio
+import json
+
+from google.genai import types
+
+from data_engine import CallSession, DataStore
+from voice_agent import KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
+
+TURNS = [
+    "Haan ji, main hi bol raha hoon, Modern Kirana Store.",
+    "Haan bolo, do minute hai.",
+    "Set Wet deo 4 piece de do.",
+    "Bas itna hi.",
+    "Haan, confirm kar do.",
+]
+
+
+async def main(rid: str, model: str) -> None:
+    session = CallSession(DataStore(), rid)
+    config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=build_system_prompt(session),
+        tools=_function_declarations(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+    )
+    client = _client()
+    print(f"Connecting to {model} ...")
+    async with client.aio.live.connect(model=model, config=config) as live:
+        print("Connected.\n")
+        for turn in [KICKOFF] + TURNS:
+            if turn != KICKOFF:
+                console_events("user_transcript", {"text": turn})
+            await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=turn)]),
+                                           turn_complete=True)
+            buf, audio_bytes = [], 0
+            waiting = True
+            while waiting:  # after a tool response the model speaks in a NEW turn: keep listening
+                tool_used = False
+                async for msg in live.receive():
+                    if msg.tool_call:
+                        tool_used = True
+                        resps = []
+                        for fc in msg.tool_call.function_calls or []:
+                            args = dict(fc.args or {})
+                            res = session.call_tool(fc.name, args)
+                            console_events("tool", {"name": fc.name, "args": args, "result": res})
+                            resps.append(types.FunctionResponse(id=fc.id, name=fc.name, response=res))
+                        await live.send_tool_response(function_responses=resps)
+                    sc = msg.server_content
+                    if sc:
+                        if sc.output_transcription and sc.output_transcription.text:
+                            buf.append(sc.output_transcription.text)
+                        if sc.model_turn:
+                            for p in sc.model_turn.parts or []:
+                                if p.inline_data and p.inline_data.data:
+                                    audio_bytes += len(p.inline_data.data)
+                        if sc.turn_complete:
+                            break
+                waiting = tool_used
+            console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio_bytes} bytes audio]"})
+            if session.ended:
+                break
+    print("\nCall log:", json.dumps(session.close(), ensure_ascii=False))
+    print("Order:", session.order_id)
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--retailer", default="R002")
+    ap.add_argument("--model", default=LIVE_MODEL)
+    a = ap.parse_args()
+    asyncio.run(main(a.retailer, a.model))

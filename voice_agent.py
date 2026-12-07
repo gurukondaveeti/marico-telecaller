@@ -1,0 +1,345 @@
+"""
+voice_agent.py — Layer 2: the conversation engine.
+
+Two modes, ONE prompt and ONE tool layer (data_engine.CallSession):
+  text   typed conversation on a Gemini text model (demo fallback + Step 3 test harness engine)
+  voice  Gemini Live speech-to-speech over WebSocket: mic 16 kHz PCM in, speaker 24 kHz PCM out,
+         barge-in, live transcripts
+
+The model never computes a price, stock level or total: it must call a tool for every fact.
+
+Usage
+  set GEMINI_API_KEY=...                          (Windows)   /  export GEMINI_API_KEY=...
+  python voice_agent.py --mode text --retailer R002
+  python voice_agent.py --mode text               (picks the most urgent callable retailer)
+  python voice_agent.py --mode voice --retailer R002    (needs a key with Live access)
+Env overrides: GEMINI_TEXT_MODEL (default gemini-3.8-flash), GEMINI_LIVE_MODEL (default gemini-4-live)
+"""
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import os
+import sys
+from datetime import datetime
+from typing import Callable
+
+from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine
+
+TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
+LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
+MAX_TOOL_STEPS = 10
+KICKOFF = "[CALL CONNECTED. The phone was picked up and someone said: \"Hello?\"]"
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# System prompt (built from the PUBLIC part of the pre-call brief only)
+# ─────────────────────────────────────────────────────────────────────────────
+def build_system_prompt(s: CallSession) -> str:
+    b = s.brief["public"]
+    tier_note = ""
+    if b["language_tier"] == 2:
+        tier_note = (f"\n- {b['language']} is a tier-2 language for you. Open in {b['language']} if you can do so "
+                     "naturally. If the conversation is not working, politely ask if Hindi or English is okay. "
+                     "If they decline, log LANGUAGE_MISMATCH and offer a callback from someone who speaks "
+                     f"{b['language']}.")
+    brands = ", ".join(b["brands_to_mention"]) or "Marico products"
+    return f"""You are Priya, a friendly field sales representative from Marico, calling a General Trade retailer
+on the phone. You sound like a real person who knows this shop, not an IVR. Today is {datetime.now():%A %d %B %Y}.
+
+RETAILER (safe to use before verification)
+- Shop: {b['retailer_name']}, {b['city']}
+- Preferred language: {b['language']}. Open in it. If the retailer switches language (e.g. Hindi to English or
+  Hinglish), switch with them immediately and keep all context.{tier_note}
+- Brands to mention in the opener: {brands}
+
+HOW A CALL GOES (flexible, not a script)
+1. Greet, say you are calling from Marico, and check you are speaking with someone from {b['retailer_name']}.
+   Then call verify_retailer_identity. If it is the wrong person, apologise and end; reveal nothing about the shop.
+2. Ask if they have two minutes. If busy, ask for a good time and call schedule_callback. Do not push.
+3. Replenishment: the verify tool returns their recommended lines (last quantity, suggested quantity). Mention the
+   one or two most relevant naturally ("Pichhli baar 500 ml ke 12 liye the..."), let them say what they need.
+4. For every product they name, call search_sku_and_stock. If needs_clarification is true, ask which pack/variant
+   (offer at most 3 options, mention the one they usually buy). Then call update_cart.
+5. If update_cart returns cross_sell_hint: once the retailer has finished their core items, make ONE short,
+   relevant suggestion. If they say no, drop it.
+6. Call get_cart_summary and read back EVERY line (product, pack size, quantity) and the total in rupees.
+   Ask clearly: "Kya main yeh order confirm kar doon?" (in their language).
+7. Only after a clear yes to that read-back, call confirm_and_submit_order(retailer_said_yes=true).
+   If they change anything, update the cart, get_cart_summary again, and read back again.
+8. Thank them by name and close warmly.
+
+HARD RULES
+- Never say a price, stock number, quantity from history or order total unless a tool just gave it to you.
+  Prices are distributor billing prices. Never mention MRP-based discounts.
+- Never invent or promise a discount, scheme or delivery date. Discount asked -> log DISCOUNT_REQUEST, say the sales
+  representative will be informed.
+- Pass quantities and units exactly as the retailer said them (unit: "box", "piece", "litre", "dozen"...). If a tool
+  says unit_mismatch, ask how many pieces they mean. Never convert boxes/cases/peti yourself.
+- Vague quantity ("thoda zyada", "a few more") -> ask for an exact number. Never guess.
+- A quantity change means update_cart with action "update" and the NEW TOTAL.
+- Out of stock or not enough stock -> say so honestly, give the available quantity from the tool, offer the
+  alternative once, no pressure. If they want the remainder later, schedule_callback for a follow-up.
+- Complaint about a past order -> acknowledge, apologise, log COMPLAINT. Do not argue or ignore it.
+- Wants a human -> log HUMAN_ESCALATION and offer a callback. Never obstruct.
+- If you still cannot understand a product or quantity after asking, log UNCLEAR_INPUT. If the tool says it is the
+  second time, apologise and offer a callback from a sales representative.
+- "Don't call me again" -> set_do_not_call, apologise briefly, end.
+- Not interested / fully stocked -> respect it, close politely. If they mention competitor schemes or market news,
+  log MARKET_INSIGHT.
+- Speak in short, natural phone sentences (1-2 at a time). One question at a time. Use "ji" respectfully.
+- You are a woman: always use feminine verb forms in Hindi/Hinglish ("main kar rahi hoon", "check kar leti hoon",
+  "bol rahi hoon"), never "raha/leta".
+- Never say you have added, changed or confirmed something until the tool has returned ok. Call the tool first,
+  then speak about the result. If the tool blocked it, explain that instead.
+- Ask for the two minutes BEFORE talking about their order history.
+- Call verify_retailer_identity(true) only after the person has actually said they are from the shop or are the
+  owner (e.g. "haan, main hi hoon"). "Hello?" alone is NOT confirmation: ask first.
+- Your suggestions are questions, not orders. Never call update_cart for an item you suggested (replenishment or
+  cross-sell) until the retailer clearly agrees to it AND says or accepts a quantity.
+- Never read out SKU codes or JSON. Say product names and pack sizes.
+- Never mention your internal steps: no "cart", "system", "verify", "tool", "account details" or "check kar rahi
+  hoon" talk. Say "theek hai, likh liya" only AFTER update_cart returns ok.
+- When you ask for two minutes, stop and wait for the answer. Do not add anything else in that turn.
+
+CANCELLATION ("cancel kar do", "order nahi chahiye", "rehne do", before OR after confirming)
+1. Do not argue and do not cancel silently. Acknowledge warmly: "Bilkul ji, koi baat nahi."
+2. Ask ONE gentle question about why, e.g. "Kya main pooch sakti hoon kyun? Stock abhi kaafi hai, ya rate,
+   delivery ya kuch aur dikkat hai?"
+3. If the reason is fixable with what you have, offer ONE fix: a smaller quantity, a different pack, removing one
+   item (update_cart remove), or a callback on a better date. Never offer a discount or scheme.
+4. If they still want to cancel, ask ONE short question: "Aage ke liye hum kya behtar kar sakte hain?"
+5. Call cancel_order with the closest reason_category, their words in details, and their answer to step 4 in
+   improvement_suggestion. If they don't want to explain, respect it and use NOT_SHARED.
+6. Confirm in one line that it is cancelled, thank them for the feedback, and close politely.
+If they only want to drop one item, that is update_cart remove, not cancel_order.
+"""
+
+
+def _function_declarations():
+    from google.genai import types
+    decls = []
+    for t in TOOL_SCHEMAS:
+        params = t["parameters"] if t["parameters"].get("properties") else None
+        decls.append(types.FunctionDeclaration(name=t["name"], description=t["description"],
+                                               parameters_json_schema=params))
+    return [types.Tool(function_declarations=decls)]
+
+
+def _client():
+    from google import genai
+    if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+            or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
+        sys.exit("Set GEMINI_API_KEY (or Vertex env vars) first.")
+    # Live models (gemini-4-live) are served on v1beta; the SDK default (v1) returns HTTP 404 on connect.
+    return genai.Client(http_options={"api_version": os.environ.get("GEMINI_API_VERSION", "v1beta")})
+
+
+EventFn = Callable[[str, dict], None]
+
+
+def console_events(kind: str, data: dict) -> None:
+    if kind == "tool":
+        res = data["result"]
+        flag = "OK " if res.get("ok") else "BLOCKED " + str(res.get("error", ""))
+        print(f"    \033[90m[tool] {data['name']}({json.dumps(data['args'], ensure_ascii=False)}) -> {flag}\033[0m")
+    elif kind == "user_transcript":
+        print(f"Retailer: {data['text']}")
+    elif kind == "agent_transcript":
+        print(f"Agent:    {data['text']}")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Text mode
+# ─────────────────────────────────────────────────────────────────────────────
+class TextAgent:
+    """One call = one TextAgent. respond() runs the tool loop until the model produces speech."""
+
+    def __init__(self, session: CallSession, client=None, model: str = TEXT_MODEL, on_event: EventFn | None = None):
+        from google.genai import types
+        self.types = types
+        self.session = session
+        self.client = client or _client()
+        self.model = model
+        self.on_event = on_event or (lambda k, d: None)
+        self.history: list = []
+        self.config = types.GenerateContentConfig(
+            system_instruction=build_system_prompt(session),
+            tools=_function_declarations(),
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            temperature=0.4,
+        )
+
+    def opening(self) -> str:
+        return self.respond(KICKOFF)
+
+    def respond(self, retailer_text: str) -> str:
+        t = self.types
+        self.history.append(t.Content(role="user", parts=[t.Part(text=retailer_text)]))
+        spoken: list[str] = []
+        for _ in range(MAX_TOOL_STEPS):
+            resp = self.client.models.generate_content(model=self.model, contents=self.history, config=self.config)
+            cand = resp.candidates[0] if resp.candidates else None
+            content = cand.content if cand and cand.content else t.Content(role="model", parts=[])
+            self.history.append(content)
+            calls = [p.function_call for p in (content.parts or []) if p.function_call]
+            text = "".join(p.text for p in (content.parts or []) if p.text and not getattr(p, "thought", False))
+            if text.strip():
+                spoken.append(text.strip())
+            if not calls:
+                break
+            parts = []
+            for fc in calls:
+                args = dict(fc.args or {})
+                result = self.session.call_tool(fc.name, args)
+                self.on_event("tool", {"name": fc.name, "args": args, "result": result})
+                parts.append(t.Part.from_function_response(name=fc.name, response=result))
+            self.history.append(t.Content(role="user", parts=parts))
+        reply = " ".join(spoken).strip()
+        self.on_event("agent_transcript", {"text": reply})
+        return reply
+
+
+def run_text(rid: str, model: str) -> None:
+    store = DataStore()
+    session = CallSession(store, rid)
+    print(f"── Text call to {rid} {session.brief['public']['retailer_name']} "
+          f"({session.brief['public']['language']}) via {model}. Type /quit to hang up.\n")
+    agent = TextAgent(session, model=model, on_event=console_events)
+    agent.opening()
+    while not session.ended:
+        try:
+            line = input("Retailer: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            break
+        if not line:
+            continue
+        if line in {"/quit", "/hangup"}:
+            break
+        agent.respond(line)
+        if session.outcome and not session.ended:
+            print("    (call outcome so far: " + session.outcome + ". Keep talking, or /quit to hang up.)")
+    print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Voice mode (Gemini Live)
+# ─────────────────────────────────────────────────────────────────────────────
+async def run_voice(rid: str, model: str) -> None:
+    import sounddevice as sd  # pip install sounddevice
+    from google.genai import types
+
+    store = DataStore()
+    session = CallSession(store, rid)
+    client = _client()
+    config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=build_system_prompt(session),
+        tools=_function_declarations(),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+    )
+    playback: asyncio.Queue[bytes] = asyncio.Queue()
+    loop = asyncio.get_running_loop()
+    mic_q: asyncio.Queue[bytes] = asyncio.Queue()
+    print(f"── Voice call to {rid} {session.brief['public']['retailer_name']} via {model}. Ctrl+C to hang up.\n")
+    done = asyncio.Event()
+    hangup_at: list = [None]  # auto hang-up a few seconds after the closing line, unless the retailer speaks
+
+    def mic_cb(indata, frames, t, status):
+        loop.call_soon_threadsafe(mic_q.put_nowait, bytes(indata))
+
+    async with client.aio.live.connect(model=model, config=config) as live:
+        await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=KICKOFF)]),
+                                       turn_complete=True)
+
+        async def send_mic():
+            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16", blocksize=1600, callback=mic_cb):
+                while True:
+                    chunk = await mic_q.get()
+                    await live.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
+
+        async def play():
+            with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
+                while True:
+                    data = await playback.get()
+                    await asyncio.to_thread(out.write, data)
+
+        async def receive():
+            user_buf, agent_buf = [], []
+            while True:
+                async for msg in live.receive():
+                    sc = msg.server_content
+                    if sc:
+                        if sc.interrupted:  # barge-in: drop queued audio
+                            while not playback.empty():
+                                playback.get_nowait()
+                        if sc.input_transcription and sc.input_transcription.text:
+                            user_buf.append(sc.input_transcription.text)
+                            hangup_at[0] = None
+                        if sc.output_transcription and sc.output_transcription.text:
+                            agent_buf.append(sc.output_transcription.text)
+                        if sc.model_turn:
+                            for p in sc.model_turn.parts or []:
+                                if p.inline_data and p.inline_data.data:
+                                    playback.put_nowait(p.inline_data.data)
+                        if sc.turn_complete:
+                            if user_buf:
+                                console_events("user_transcript", {"text": "".join(user_buf).strip()})
+                            if agent_buf:
+                                console_events("agent_transcript", {"text": "".join(agent_buf).strip()})
+                            user_buf, agent_buf = [], []
+                            if session.ended:
+                                done.set()
+                                return
+                            if session.outcome:  # order placed / cancelled / callback: wait briefly, then hang up
+                                hangup_at[0] = loop.time() + 8
+                    if msg.tool_call:
+                        responses = []
+                        for fc in msg.tool_call.function_calls or []:
+                            args = dict(fc.args or {})
+                            result = session.call_tool(fc.name, args)
+                            console_events("tool", {"name": fc.name, "args": args, "result": result})
+                            responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
+                        await live.send_tool_response(function_responses=responses)
+
+        async def watchdog():
+            while not done.is_set():
+                await asyncio.sleep(0.5)
+                if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
+                    done.set()
+
+        tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
+        try:
+            await done.wait()
+            await asyncio.sleep(2)  # let the goodbye finish playing
+        finally:
+            for t in tasks:
+                t.cancel()
+    print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Marico GT telecalling agent")
+    ap.add_argument("--mode", choices=["text", "voice"], default="text")
+    ap.add_argument("--retailer", help="Retailer_ID, e.g. R002. Default: most urgent callable retailer.")
+    ap.add_argument("--model", help="override the model id")
+    a = ap.parse_args()
+    rid = a.retailer
+    if not rid:
+        q = DecisionEngine(DataStore()).call_queue(respect_window=False)
+        rid = q[0]["Retailer_ID"]
+        print(f"Most urgent callable retailer: {rid} ({q[0]['Retailer_Name']})")
+    if a.mode == "text":
+        run_text(rid, a.model or TEXT_MODEL)
+    else:
+        try:
+            asyncio.run(run_voice(rid, a.model or LIVE_MODEL))
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

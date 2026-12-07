@@ -1,0 +1,871 @@
+"""
+data_engine.py — Layers 0, 1 and 3 of the Marico GT telecalling agent.
+
+Layer 0  DataStore       Excel -> SQLite, validation, structured outputs (JSON / JSONL)
+Layer 1  DecisionEngine  who to call, what / how much to recommend, cross-sell, escalation rules
+Layer 3  CallSession     server-side call state + the 8 guardrail tools the LLM is allowed to call
+
+Core principle: the LLM owns the conversation; this file owns every fact.
+Prices, stock, units, cart contents and order totals never come from the model.
+
+Data rules enforced here (from the brief / workbook README):
+  * stock is always checked at the retailer's MAPPED distributor (Retailer_Master.Distributor_ID)
+  * a quantity above Available_Stock_Units is never accepted
+  * order value uses Distributor_Billing_Price_INR, never MRP
+  * an order is only written after a full read-back AND explicit confirmation
+"""
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, time
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
+HERE = Path(__file__).resolve().parent
+DEFAULT_XLSX = HERE / "data" / "Marico_Synthetic_Data.xlsx"
+DEFAULT_OUT = HERE / "outputs"
+
+SHEETS = ["Retailer_Master", "Product_Master", "Purchase_History",
+          "Distributor_Inventory", "Retailer_Preferences", "Call_Scenarios"]
+
+# Languages Gemini Live handles directly (tier 1) vs. long-tail routed elsewhere (tier 2).
+TIER2_LANGUAGES = {"Assamese"}
+
+# Units that map 1:1 to the SKU's sellable unit.
+UNIT_WORDS = {"piece", "pieces", "pc", "pcs", "unit", "units", "bottle", "bottles", "pack", "packs",
+              "packet", "packets", "sachet", "sachets", "jar", "jars", "tin", "tins", "tube", "tubes",
+              "can", "cans", "nag", "piece(s)", "1-litre pack", "5-litre pack", ""}
+# Well-defined multipliers (not a guess).
+DOZEN_WORDS = {"dozen", "darjan", "darzan", "dz"}
+# Container words with NO documented conversion (CS07): never guess, always clarify.
+UNDEFINED_CONTAINER_WORDS = {"box", "boxes", "case", "cases", "peti", "petti", "carton", "cartons",
+                             "crate", "crates", "dabba", "dabbe", "outer", "outers", "bundle", "bundles"}
+LITRE_WORDS = {"l", "lt", "ltr", "ltrs", "litre", "litres", "liter", "liters"}
+
+# Cross-sell text in Retailer_Preferences -> candidate SKUs, in order of preference.
+CROSS_SELL_MAP = {
+    "parachute 200 ml to 500 ml trade-up": ["P001"],
+    "saffola gold replenishment": ["P006", "P007"],
+    "livon / set wet personal care cross-sell": ["P012", "P014", "P015", "P013"],
+    "saffola oats cross-sell": ["P009", "P010", "P011"],
+}
+
+# Colloquial / Hinglish words -> catalogue vocabulary for SKU search.
+SYNONYMS = {
+    "nariyal": "coconut", "naariyal": "coconut", "tel": "oil", "tail": "oil",
+    "jasmine": "jasmine", "chameli": "jasmine", "aloe": "aloe", "aloevera": "aloe vera",
+    "deo": "deodorant", "deodrant": "deodorant", "gel": "gel", "cream": "cream",
+    "oat": "oats", "oats": "oats", "masala": "masala", "shahad": "honey", "shehad": "honey",
+    "peanut": "peanut", "butter": "butter", "serum": "serum", "setwet": "set wet",
+    "parashoot": "parachute", "parachut": "parachute", "safola": "saffola", "saffolla": "saffola",
+    "livan": "livon", "nihaar": "nihar",
+}
+SIZE_ADJECTIVES = {"small", "chhota", "chhoti", "chota", "choti", "big", "bada", "badi", "large",
+                   "medium", "beech", "wala", "wali", "bottle", "packet", "pack"}
+
+
+def _norm(s: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9. ]", " ", str(s).lower())).strip()
+
+
+def _pack_volume(pack_size: str) -> tuple[float, str] | None:
+    """'500 ml' -> (500,'ml'); '1 litre' -> (1000,'ml'); '1 kg' -> (1000,'g')."""
+    m = re.match(r"\s*([\d.]+)\s*([a-z]+)", str(pack_size).lower())
+    if not m:
+        return None
+    n, u = float(m.group(1)), m.group(2)
+    if u in LITRE_WORDS:
+        return n * 1000, "ml"
+    if u in {"kg", "kgs"}:
+        return n * 1000, "g"
+    if u in {"ml"}:
+        return n, "ml"
+    if u in {"g", "gm", "gms", "gram", "grams"}:
+        return n, "g"
+    return None
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER 0 — Data & Output
+# ═════════════════════════════════════════════════════════════════════════════
+class DataStore:
+    def __init__(self, xlsx_path: str | Path = DEFAULT_XLSX, out_dir: str | Path = DEFAULT_OUT,
+                 db_path: str = ":memory:"):
+        self.xlsx_path = Path(xlsx_path)
+        self.out_dir = Path(out_dir)
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.issues: list[str] = []
+        self._load()
+        self.issues += self._validate()
+
+    # ── load ────────────────────────────────────────────────────────────────
+    def _load(self) -> None:
+        frames = pd.read_excel(self.xlsx_path, sheet_name=None)
+        missing = [s for s in SHEETS if s not in frames]
+        if missing:
+            raise ValueError(f"Workbook is missing sheets: {missing}")
+        for name in SHEETS:
+            df = frames[name].copy()
+            df.columns = [str(c).strip() for c in df.columns]
+            for c in df.columns:
+                if df[c].dtype == object:
+                    df[c] = df[c].astype(str).str.strip().where(df[c].notna(), None)
+            df.to_sql(name, self.db, index=False, if_exists="replace")
+        if "README" in frames:
+            self.readme = {str(r.iloc[0]): str(r.iloc[1]) for _, r in frames["README"].iterrows()}
+        else:
+            self.readme = {}
+        cur = self.db.cursor()
+        cur.execute("CREATE UNIQUE INDEX IF NOT EXISTS ix_inv ON Distributor_Inventory(Distributor_ID, SKU_ID)")
+        cur.execute("CREATE INDEX IF NOT EXISTS ix_ph ON Purchase_History(Retailer_ID)")
+        self.db.commit()
+
+    # ── validation (imperfect, interconnected data) ─────────────────────────
+    def _validate(self) -> list[str]:
+        q = lambda sql: [tuple(r) for r in self.db.execute(sql).fetchall()]
+        issues = []
+        for rid, did in q("""SELECT r.Retailer_ID, r.Distributor_ID FROM Retailer_Master r
+                             WHERE r.Distributor_ID NOT IN (SELECT DISTINCT Distributor_ID FROM Distributor_Inventory)"""):
+            issues.append(f"ERROR retailer {rid} maps to distributor {did} with no inventory rows")
+        for (sku,) in q("SELECT DISTINCT SKU_ID FROM Purchase_History WHERE SKU_ID NOT IN (SELECT SKU_ID FROM Product_Master)"):
+            issues.append(f"ERROR purchase history references unknown SKU {sku}")
+        for (rid,) in q("SELECT DISTINCT Retailer_ID FROM Purchase_History WHERE Retailer_ID NOT IN (SELECT Retailer_ID FROM Retailer_Master)"):
+            issues.append(f"ERROR purchase history references unknown retailer {rid}")
+        for (rid,) in q("SELECT Retailer_ID FROM Retailer_Master WHERE Retailer_ID NOT IN (SELECT Retailer_ID FROM Retailer_Preferences)"):
+            issues.append(f"WARN retailer {rid} has no preferences row")
+        for (n,) in q("SELECT COUNT(*) FROM Purchase_History p JOIN Retailer_Master r USING(Retailer_ID) "
+                      "LEFT JOIN Distributor_Inventory i ON i.Distributor_ID=r.Distributor_ID AND i.SKU_ID=p.SKU_ID "
+                      "WHERE i.SKU_ID IS NULL"):
+            if n:
+                issues.append(f"WARN {n} purchase-history lines have no inventory row at the mapped distributor")
+        for (n,) in q("SELECT COUNT(*) FROM Distributor_Inventory WHERE Available_Stock_Units < 0"):
+            if n:
+                issues.append(f"ERROR {n} inventory rows have negative stock")
+        for (n,) in q("""SELECT COUNT(*) FROM Distributor_Inventory WHERE
+                         (Available_Stock_Units = 0 AND Stock_Status != 'Out of stock') OR
+                         (Available_Stock_Units > 0 AND Stock_Status = 'Out of stock')"""):
+            if n:
+                issues.append(f"WARN {n} inventory rows where Stock_Status disagrees with Available_Stock_Units "
+                              "(units are trusted)")
+        for (n,) in q("""SELECT COUNT(*) FROM Retailer_Master r JOIN Retailer_Preferences p USING(Retailer_ID)
+                         WHERE r.Preferred_Language != p.Preferred_Language"""):
+            if n:
+                issues.append(f"WARN {n} retailers have different languages in Master vs Preferences (Preferences used)")
+        # README record counts vs reality
+        rec = self.readme.get("Records", "")
+        counts = {
+            "test scenarios": q("SELECT COUNT(*) FROM Call_Scenarios")[0][0],
+            "distributor-SKU inventory rows": q("SELECT COUNT(*) FROM Distributor_Inventory")[0][0],
+            "retailers": q("SELECT COUNT(*) FROM Retailer_Master")[0][0],
+            "SKUs": q("SELECT COUNT(*) FROM Product_Master")[0][0],
+        }
+        for label, actual in counts.items():
+            m = re.search(r"([\d,]+)\s+" + re.escape(label), rec)
+            if m and int(m.group(1).replace(",", "")) != actual:
+                issues.append(f"NOTE README says {m.group(1)} {label}; workbook has {actual}")
+        return issues
+
+    # ── reads ───────────────────────────────────────────────────────────────
+    def one(self, sql: str, *args) -> dict | None:
+        r = self.db.execute(sql, args).fetchone()
+        return dict(r) if r else None
+
+    def all(self, sql: str, *args) -> list[dict]:
+        return [dict(r) for r in self.db.execute(sql, args).fetchall()]
+
+    def retailer(self, rid: str) -> dict | None:
+        return self.one("""SELECT r.*, p.Preferred_Calling_Window, p.Preferred_Language AS Pref_Language,
+                                  p.Preferred_Brands, p.Purchase_Frequency_Days, p.Typical_Order_Value_INR,
+                                  p.Cross_Sell_Opportunity, p.Do_Not_Call_Flag
+                           FROM Retailer_Master r LEFT JOIN Retailer_Preferences p USING(Retailer_ID)
+                           WHERE r.Retailer_ID = ?""", rid)
+
+    def product(self, sku: str) -> dict | None:
+        return self.one("SELECT * FROM Product_Master WHERE SKU_ID = ?", sku)
+
+    def products(self) -> list[dict]:
+        return self.all("SELECT * FROM Product_Master ORDER BY SKU_ID")
+
+    def history(self, rid: str) -> list[dict]:
+        return self.all("""SELECT h.*, p.Brand, p.Product_Name, p.Pack_Size, p.Selling_Unit
+                           FROM Purchase_History h JOIN Product_Master p USING(SKU_ID)
+                           WHERE h.Retailer_ID = ? ORDER BY h.Days_Since_Last_Order DESC""", rid)
+
+    def stock(self, rid: str, sku: str) -> int:
+        """Stock for a SKU at the retailer's MAPPED distributor. 0 if no row."""
+        r = self.one("""SELECT i.Available_Stock_Units FROM Retailer_Master r
+                        JOIN Distributor_Inventory i ON i.Distributor_ID = r.Distributor_ID
+                        WHERE r.Retailer_ID = ? AND i.SKU_ID = ?""", rid, sku)
+        return int(r["Available_Stock_Units"]) if r else 0
+
+    def price(self, sku: str) -> float:
+        """Distributor billing price — the ONLY price used for order value."""
+        return float(self.product(sku)["Distributor_Billing_Price_INR"])
+
+    # ── writes ──────────────────────────────────────────────────────────────
+    def decrement_stock(self, rid: str, sku: str, qty: int) -> None:
+        self.db.execute("""UPDATE Distributor_Inventory SET Available_Stock_Units = Available_Stock_Units - ?
+                           WHERE SKU_ID = ? AND Distributor_ID =
+                                 (SELECT Distributor_ID FROM Retailer_Master WHERE Retailer_ID = ?)""",
+                        (qty, sku, rid))
+        self.db.commit()
+
+    def set_dnc(self, rid: str) -> None:
+        self.db.execute("UPDATE Retailer_Preferences SET Do_Not_Call_Flag='Yes' WHERE Retailer_ID=?", (rid,))
+        self.db.commit()
+
+    def write_json(self, sub: str, name: str, obj: dict) -> Path:
+        d = self.out_dir / sub
+        d.mkdir(parents=True, exist_ok=True)
+        p = d / f"{name}.json"
+        p.write_text(json.dumps(obj, indent=2, ensure_ascii=False))
+        return p
+
+    def append_jsonl(self, name: str, obj: dict) -> None:
+        with open(self.out_dir / f"{name}.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER 1 — Pre-call Decision Engine (deterministic rules, no LLM)
+# ═════════════════════════════════════════════════════════════════════════════
+def _parse_window(w: str) -> tuple[time, time] | None:
+    m = re.match(r"\s*(\d{1,2}):(\d{2})\s*-\s*(\d{1,2}):(\d{2})", str(w or ""))
+    if not m:
+        return None
+    a, b, c, d = map(int, m.groups())
+    return time(a, b), time(c, d)
+
+
+class DecisionEngine:
+    def __init__(self, store: DataStore):
+        self.s = store
+
+    # When to call ----------------------------------------------------------
+    def call_queue(self, now: datetime | None = None, respect_window: bool = True) -> list[dict]:
+        """Callable retailers, most urgent first.
+        urgency = (days since last order of anything / Purchase_Frequency_Days) x value weight,
+        value weight = Typical_Order_Value / median typical order value (so bigger outlets rank higher
+        at equal lateness). DNC retailers are never returned."""
+        now = now or datetime.now()
+        rows = self.s.all("""SELECT r.Retailer_ID, r.Retailer_Name, r.City, r.Retailer_Segment,
+                                    p.Preferred_Calling_Window, p.Preferred_Language, p.Purchase_Frequency_Days,
+                                    p.Typical_Order_Value_INR, p.Do_Not_Call_Flag,
+                                    (SELECT MIN(Days_Since_Last_Order) FROM Purchase_History h
+                                     WHERE h.Retailer_ID = r.Retailer_ID) AS days_since_any
+                             FROM Retailer_Master r JOIN Retailer_Preferences p USING(Retailer_ID)""")
+        vals = sorted(r["Typical_Order_Value_INR"] or 0 for r in rows)
+        median = vals[len(vals) // 2] or 1
+        out = []
+        for r in rows:
+            if str(r["Do_Not_Call_Flag"]).strip().lower() == "yes":
+                continue
+            win = _parse_window(r["Preferred_Calling_Window"])
+            in_window = bool(win and win[0] <= now.time() < win[1])
+            if respect_window and not in_window:
+                continue
+            freq = r["Purchase_Frequency_Days"] or 30
+            lateness = (r["days_since_any"] or 0) / freq
+            weight = (r["Typical_Order_Value_INR"] or median) / median
+            out.append({**r, "in_window": in_window, "lateness": round(lateness, 2),
+                        "urgency": round(lateness * weight, 3)})
+        return sorted(out, key=lambda x: x["urgency"], reverse=True)
+
+    # What & how much --------------------------------------------------------
+    def recommendations(self, rid: str, top_n: int = 3) -> list[dict]:
+        """SKUs most likely to be running low, in stock at the mapped distributor.
+        depletion = estimated units sold since last order / last order qty
+                  = (Avg_Monthly x days_since/30) / Last_Order_Qty
+        qty = min(max(MOQ, round(Avg_Monthly x days_since/30)), stock), kept within 0.5x-1.5x of the
+        last order so a single long gap cannot produce a spike."""
+        recs = []
+        for h in self.s.history(rid):
+            stock = self.s.stock(rid, h["SKU_ID"])
+            if stock <= 0:
+                continue
+            avg, days = h["Average_Monthly_Quantity_Units"] or 0, h["Days_Since_Last_Order"] or 0
+            last = h["Last_Order_Quantity_Units"] or avg or 1
+            consumed = avg * days / 30
+            depletion = consumed / last if last else 0
+            moq = int(self.s.product(h["SKU_ID"])["MOQ_Units"] or 1)
+            qty = round(consumed)
+            qty = max(qty, round(0.5 * last), moq)
+            qty = min(qty, round(1.5 * last) if last else qty, stock)
+            qty = max(qty, min(moq, stock))
+            recs.append({
+                "sku_id": h["SKU_ID"], "product": f'{h["Product_Name"]} {h["Pack_Size"]}',
+                "selling_unit": h["Selling_Unit"], "last_qty": h["Last_Order_Quantity_Units"],
+                "previous_qty": h["Previous_Order_Quantity_Units"], "avg_monthly_qty": avg,
+                "days_since_last_order": days, "depletion": round(depletion, 2),
+                "suggested_qty": int(qty), "available_stock": stock,
+                "unit_price_inr": self.s.price(h["SKU_ID"]),
+                "reason": f"last ordered {days} days ago ({last} units); sells ~{avg}/month",
+            })
+        recs.sort(key=lambda r: (r["depletion"], r["avg_monthly_qty"]), reverse=True)
+        return recs[:top_n]
+
+    # When to cross-sell ----------------------------------------------------
+    def cross_sell(self, rid: str) -> dict | None:
+        """One in-stock item from Retailer_Preferences.Cross_Sell_Opportunity.
+        Only revealed to the agent AFTER the core order has a line in it (see CallSession)."""
+        r = self.s.retailer(rid)
+        opp = _norm(r.get("Cross_Sell_Opportunity") or "")
+        if not opp or "no clear" in opp:
+            return None
+        bought = {h["SKU_ID"] for h in self.s.history(rid)}
+        for key, skus in CROSS_SELL_MAP.items():
+            if _norm(key) == opp:
+                if key.startswith("parachute 200 ml") and "P002" not in bought:
+                    return None
+                if key.startswith("saffola gold"):  # replenishment: prefer the pack they already buy
+                    skus = sorted(skus, key=lambda s: s not in bought)
+                    pool = skus
+                else:  # cross-sell / trade-up: something they do NOT already buy
+                    pool = [s for s in skus if s not in bought]
+                for sku in pool:
+                    if self.s.stock(rid, sku) > 0:
+                        p = self.s.product(sku)
+                        return {"sku_id": sku, "product": f'{p["Product_Name"]} {p["Pack_Size"]}',
+                                "opportunity": r["Cross_Sell_Opportunity"],
+                                "unit_price_inr": float(p["Distributor_Billing_Price_INR"]),
+                                "available_stock": self.s.stock(rid, sku)}
+        return None
+
+    # Brief -----------------------------------------------------------------
+    def build_brief(self, rid: str) -> dict:
+        """Pre-call brief. 'public' is safe to say before identity is verified; 'gated' is released to
+        the agent only by verify_retailer_identity(True) (CS15)."""
+        r = self.s.retailer(rid)
+        if not r:
+            raise KeyError(f"Unknown retailer {rid}")
+        lang = r.get("Pref_Language") or r["Preferred_Language"]
+        return {
+            "retailer_id": rid,
+            "public": {
+                "retailer_name": r["Retailer_Name"], "city": r["City"], "language": lang,
+                "language_tier": 2 if lang in TIER2_LANGUAGES else 1,
+                "brands_to_mention": [b.strip() for b in str(r.get("Preferred_Brands") or "").split(",") if b.strip()][:2],
+                "do_not_call": str(r.get("Do_Not_Call_Flag")).lower() == "yes",
+                "calling_window": r.get("Preferred_Calling_Window"),
+            },
+            "gated": {
+                "outlet_type": r["Outlet_Type"], "segment": r["Retailer_Segment"],
+                "distributor_id": r["Distributor_ID"],
+                "typical_order_value_inr": r.get("Typical_Order_Value_INR"),
+                "purchase_frequency_days": r.get("Purchase_Frequency_Days"),
+                "recommendations": self.recommendations(rid),
+            },
+            "escalation_rules": ESCALATION_RULES,
+        }
+
+
+ESCALATION_RULES = [
+    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT; acknowledge; no pushing (CS06)",
+    "Discount / scheme beyond billing price -> do not promise; log DISCOUNT_REQUEST for the sales rep (CS08)",
+    "Retailer asks for a person -> log HUMAN_ESCALATION and offer a callback; never obstruct (CS10)",
+    "Same item/quantity still unclear after asking twice -> log UNCLEAR_INPUT each time; the 2nd escalates (CS18)",
+    "Tier-2 language and the retailer declines Hindi/English -> log LANGUAGE_MISMATCH, offer callback",
+]
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# LAYER 3 — Call session + 8 guardrail tools
+# ═════════════════════════════════════════════════════════════════════════════
+@dataclass
+class CallSession:
+    store: DataStore
+    retailer_id: str
+    language: str | None = None
+    call_id: str = field(default_factory=lambda: "CALL-" + uuid.uuid4().hex[:8].upper())
+    verified: bool | None = None
+    cart: dict[str, int] = field(default_factory=dict)
+    cart_version: int = 0
+    summary_version: int = -1
+    unclear_count: int = 0
+    cross_sell_offered: bool = False
+    ended: bool = False
+    outcome: str | None = None
+    order_id: str | None = None
+    placed_order: dict | None = None
+    events: list[dict] = field(default_factory=list)
+    allow_dnc: bool = False  # tests only
+
+    def __post_init__(self):
+        self.engine = DecisionEngine(self.store)
+        self.brief = self.engine.build_brief(self.retailer_id)
+        if self.brief["public"]["do_not_call"] and not self.allow_dnc:
+            raise PermissionError(f"{self.retailer_id} is on the do-not-call list; the call must not be placed.")
+        self.language = self.language or self.brief["public"]["language"]
+        self._cross_sell = self.engine.cross_sell(self.retailer_id)
+        self.started_at = datetime.now().isoformat(timespec="seconds")
+
+    # ── dispatcher used by the voice / text agent ───────────────────────────
+    def call_tool(self, name: str, args: dict | None = None) -> dict:
+        args = args or {}
+        fn = getattr(self, name, None)
+        if name not in TOOL_NAMES or fn is None:
+            res = {"ok": False, "error": "unknown_tool", "message": f"No tool named {name}"}
+        elif self.ended and name not in {"get_cart_summary"}:
+            res = {"ok": False, "error": "call_ended", "message": "This call is already closed."}
+        else:
+            try:
+                res = fn(**args)
+            except TypeError as e:
+                res = {"ok": False, "error": "bad_arguments", "message": str(e)}
+        self.events.append({"t": datetime.now().isoformat(timespec="seconds"), "tool": name,
+                            "args": args, "result": res})
+        return res
+
+    def _need_verified(self) -> dict | None:
+        if self.verified is not True:
+            return {"ok": False, "error": "identity_not_verified",
+                    "message": "Confirm you are speaking to the named retailer before discussing orders or history."}
+        return None
+
+    def _line(self, sku: str, qty: int) -> dict:
+        p = self.store.product(sku)
+        price = float(p["Distributor_Billing_Price_INR"])
+        return {"sku_id": sku, "product": f'{p["Product_Name"]} {p["Pack_Size"]}',
+                "qty": qty, "selling_unit": p["Selling_Unit"], "unit_price_inr": price,
+                "line_value_inr": round(price * qty, 2)}
+
+    def _alternatives(self, sku: str, limit: int = 2) -> list[dict]:
+        """In-stock alternatives: same brand+product other pack first, then same category."""
+        p = self.store.product(sku)
+        cands = self.store.all("SELECT * FROM Product_Master WHERE SKU_ID != ? AND Category = ?", sku, p["Category"])
+        cands.sort(key=lambda c: (c["Product_Name"] != p["Product_Name"], c["Brand"] != p["Brand"]))
+        out = []
+        for c in cands:
+            st = self.store.stock(self.retailer_id, c["SKU_ID"])
+            if st > 0:
+                out.append({"sku_id": c["SKU_ID"], "product": f'{c["Product_Name"]} {c["Pack_Size"]}',
+                            "available_stock": st, "unit_price_inr": float(c["Distributor_Billing_Price_INR"])})
+            if len(out) >= limit:
+                break
+        return out
+
+    # ── Tool 1 ──────────────────────────────────────────────────────────────
+    def verify_retailer_identity(self, is_verified: bool) -> dict:
+        """CS15 privacy gate."""
+        if not is_verified:
+            self.verified = False
+            self._finish("WRONG_PERSON")
+            return {"ok": True, "verified": False,
+                    "instruction": "Apologise for the trouble and end the call politely. Do NOT mention any "
+                                   "purchase history, orders or business details."}
+        self.verified = True
+        g = self.brief["gated"]
+        return {"ok": True, "verified": True, "recommendations": g["recommendations"],
+                "typical_order_value_inr": g["typical_order_value_inr"],
+                "instruction": "Ask permission for 2 minutes, then discuss replenishment using these lines. "
+                               "Quote last quantities from the data, never invent them."}
+
+    # ── Tool 2 ──────────────────────────────────────────────────────────────
+    def search_sku_and_stock(self, query: str) -> dict:
+        """Fuzzy SKU search + live stock at the mapped distributor (CS01, CS03, CS12)."""
+        q = _norm(query)
+        toks = [SYNONYMS.get(t, t) for t in q.split()]
+        qn = " ".join(toks)
+        # explicit size e.g. '500 ml', '1 litre', '5l', '200ml'
+        size = None
+        m = re.search(r"(\d+(?:\.\d+)?)\s*(ml|l|lt|ltr|ltrs|litre|litres|liter|liters|g|gm|gms|gram|grams|kg|kgs)\b", qn)
+        if m:
+            size = _pack_volume(f"{m.group(1)} {m.group(2)}")
+        products = self.store.products()
+        scored = []
+        for p in products:
+            name = _norm(f'{p["Brand"]} {p["Product_Name"]} {p["Category"]}')
+            name_words = set(name.split())
+            hits = sum(1 for t in toks if t in name_words or (len(t) > 3 and t in name))
+            fuzzy = max((SequenceMatcher(None, t, w).ratio() for t in toks for w in name_words if len(t) > 3),
+                        default=0)
+            score = hits + (0.8 if fuzzy > 0.82 and hits == 0 else 0)
+            if score > 0:
+                scored.append((score, p))
+        if not scored:
+            return {"ok": True, "candidates": [], "needs_clarification": True,
+                    "message": "No matching Marico product. Ask the retailer to name the brand and pack size."}
+        best = max(s for s, _ in scored)
+        cands = [p for s, p in scored if s >= best - 0.01]
+        bought = {h["SKU_ID"] for h in self.store.history(self.retailer_id)} if self.verified else set()
+        volume_note = None
+        if size:
+            exact = [p for p in cands if _pack_volume(p["Pack_Size"]) == size]
+            if exact:
+                cands = exact
+            elif size[1] == "ml":  # e.g. '10 litre Saffola Gold': a total volume, not a pack size
+                div = [p for p in cands if (v := _pack_volume(p["Pack_Size"])) and v[1] == "ml"
+                       and size[0] % v[0] == 0]
+                if div:
+                    in_hist = [p for p in div if p["SKU_ID"] in bought]
+                    if len(in_hist) == 1:
+                        cands = in_hist
+                    elif not in_hist:  # README rule: Saffola Gold litres are 1-litre packs
+                        cands = [min(div, key=lambda p: _pack_volume(p["Pack_Size"])[0])]
+                    else:
+                        cands = div
+                    volume_note = {"total_ml": size[0], "options": [
+                        {"sku_id": p["SKU_ID"], "pack": p["Pack_Size"],
+                         "qty": int(size[0] // _pack_volume(p["Pack_Size"])[0])} for p in cands]}
+        elif not size:  # bare number like 'Nihar 500' -> match pack-size number
+            nums = {float(x) for x in re.findall(r"\b(\d+(?:\.\d+)?)\b", qn)}
+            numbered = [p for p in cands if (v := re.match(r"([\d.]+)", str(p["Pack_Size"]))) and float(v.group(1)) in nums]
+            if numbered:
+                cands = numbered
+        # order for a voice prompt: what they usually buy, then by size adjective, then catalogue order
+        want_big = any(t in {"big", "bada", "badi", "large"} for t in toks)
+        want_small = any(t in {"small", "chhota", "chhoti", "chota", "choti"} for t in toks)
+        def _key(p):
+            v = (_pack_volume(p["Pack_Size"]) or (0, ""))[0]
+            return (-v if want_big else v if want_small else 0, p["SKU_ID"] not in bought, p["SKU_ID"])
+        cands = sorted(cands, key=_key)
+        more = max(0, len(cands) - 4)
+        cands = cands[:4]
+        out = []
+        for p in cands:
+            st = self.store.stock(self.retailer_id, p["SKU_ID"])
+            out.append({"sku_id": p["SKU_ID"], "product": f'{p["Product_Name"]} {p["Pack_Size"]}',
+                        "brand": p["Brand"], "pack_size": p["Pack_Size"], "selling_unit": p["Selling_Unit"],
+                        "unit_price_inr": float(p["Distributor_Billing_Price_INR"]), "available_stock": st,
+                        "in_stock": st > 0, "retailer_usually_buys": p["SKU_ID"] in bought})
+        res = {"ok": True, "candidates": out, "needs_clarification": len(out) > 1}
+        if more:
+            res["more_matches"] = more
+        if volume_note:
+            res["volume_interpretation"] = volume_note
+        if len(out) > 1:
+            res["instruction"] = ("More than one pack matches. Ask which pack size/variant before adding. "
+                                  "You may mention the one they usually buy.")
+        elif out and not out[0]["in_stock"]:
+            res["instruction"] = "Out of stock at their distributor. Say so honestly; offer an in-stock alternative once, no pressure."
+            res["alternatives"] = self._alternatives(out[0]["sku_id"])
+        return res
+
+    # ── Tool 3 ──────────────────────────────────────────────────────────────
+    def update_cart(self, sku_id: str, qty: int | float | str = 0, unit: str = "piece",
+                    action: str = "add") -> dict:
+        """add / update / remove. Unit gate (CS07), stock cap (CS03/CS13), quantity change (CS04)."""
+        if (e := self._need_verified()):
+            return e
+        if self.order_id:
+            return {"ok": False, "error": "order_already_placed",
+                    "message": "The order is already placed. If the retailer wants changes, ask whether to cancel it "
+                               "(cancel_order) and take a fresh order."}
+        sku_id = str(sku_id).strip().upper()
+        p = self.store.product(sku_id)
+        if not p:
+            return {"ok": False, "error": "unknown_sku", "message": "Use search_sku_and_stock to find the right SKU first."}
+        action = str(action).lower()
+        if action == "remove":
+            if sku_id in self.cart:
+                del self.cart[sku_id]
+                self.cart_version += 1
+            return {"ok": True, "cart": self._cart_lines()}
+        if action not in {"add", "update"}:
+            return {"ok": False, "error": "bad_action", "message": "action must be add, update or remove"}
+
+        # ---- unit gate ----
+        u = _norm(unit)
+        try:
+            n = float(qty)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "unclear_quantity",
+                    "message": "Quantity is not a number. Ask for an exact number of units; do not infer (CS11)."}
+        if u in UNDEFINED_CONTAINER_WORDS or any(w in UNDEFINED_CONTAINER_WORDS for w in u.split()):
+            return {"ok": False, "error": "unit_mismatch",
+                    "message": f"'{unit}' has no documented conversion for {p['Product_Name']} {p['Pack_Size']}. "
+                               f"Ask how many {p['Selling_Unit']}s they mean. Do not guess (CS07)."}
+        if u in DOZEN_WORDS:
+            n *= 12
+        elif u in LITRE_WORDS:
+            vol = _pack_volume(p["Pack_Size"])
+            if not vol or vol[1] != "ml" or (n * 1000) % vol[0]:
+                return {"ok": False, "error": "unit_mismatch",
+                        "message": f"{qty} litres does not convert cleanly to {p['Pack_Size']} packs. Ask for a number of packs."}
+            n = n * 1000 / vol[0]
+        elif u not in UNIT_WORDS and u != _norm(p["Selling_Unit"]):
+            return {"ok": False, "error": "unit_mismatch",
+                    "message": f"Unit '{unit}' not recognised for this SKU. Ask for a number of {p['Selling_Unit']}s."}
+        if n != int(n) or n <= 0:
+            return {"ok": False, "error": "bad_quantity", "message": "Quantity must be a whole number of units above zero."}
+        n = int(n)
+
+        if action == "add" and sku_id in self.cart:
+            return {"ok": False, "error": "already_in_cart", "current_qty": self.cart[sku_id],
+                    "message": "This SKU is already in the cart. If the retailer is changing the quantity, call "
+                               "update with the NEW TOTAL (not the difference). Confirm with them if unsure."}
+        moq = int(p["MOQ_Units"] or 1)
+        if n < moq:
+            return {"ok": False, "error": "below_moq", "moq": moq, "message": f"Minimum order is {moq} units."}
+
+        # ---- stock cap (mapped distributor) ----
+        stock = self.store.stock(self.retailer_id, sku_id)
+        if stock <= 0:
+            return {"ok": False, "error": "out_of_stock", "available_stock": 0,
+                    "alternatives": self._alternatives(sku_id),
+                    "message": "Out of stock at the retailer's distributor. Do not add. Offer an alternative once, no pressure (CS03)."}
+        if n > stock:
+            return {"ok": False, "error": "exceeds_stock", "requested": n, "available_stock": stock,
+                    "alternatives": self._alternatives(sku_id),
+                    "message": f"Only {stock} available. Ask whether to take {stock} now (and log the remaining "
+                               f"{n - stock} as a follow-up via schedule_callback) or choose an alternative (CS13)."}
+
+        self.cart[sku_id] = n
+        self.cart_version += 1
+        res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines()}
+        # Cross-sell is revealed only once the core order has started, and only once.
+        if (not self.cross_sell_offered and self._cross_sell and self._cross_sell["sku_id"] not in self.cart):
+            self.cross_sell_offered = True
+            res["cross_sell_hint"] = {**self._cross_sell, "instruction":
+                                      "After the retailer finishes their core items, make ONE short, contextual "
+                                      "suggestion. Accept a no immediately."}
+        return res
+
+    def _cart_lines(self) -> dict:
+        lines = [self._line(s, q) for s, q in self.cart.items()]
+        return {"lines": lines, "total_value_inr": round(sum(l["line_value_inr"] for l in lines), 2)}
+
+    # ── Tool 4 ──────────────────────────────────────────────────────────────
+    def get_cart_summary(self) -> dict:
+        """Mandatory read-back. Marks the current cart version as read back (confirm gate, CS17)."""
+        c = self._cart_lines()
+        if not c["lines"]:
+            return {"ok": True, **c, "message": "Cart is empty."}
+        self.summary_version = self.cart_version
+        return {"ok": True, **c, "instruction": "Read back EVERY line (product, pack size, quantity) and the total, "
+                                                "then ask for an explicit yes. If they correct anything, update the "
+                                                "cart and read back again."}
+
+    # ── Tool 5 ──────────────────────────────────────────────────────────────
+    def confirm_and_submit_order(self, retailer_said_yes: bool = True) -> dict:
+        """Hard confirm gate: verified, non-empty, latest cart read back, explicit yes, stock re-checked."""
+        if (e := self._need_verified()):
+            return e
+        if self.order_id:
+            return {"ok": False, "error": "order_already_placed", "order_id": self.order_id,
+                    "message": "This order is already placed. Do not place it twice."}
+        if not self.cart:
+            return {"ok": False, "error": "empty_cart", "message": "Nothing to confirm."}
+        if self.summary_version != self.cart_version:
+            return {"ok": False, "error": "readback_required",
+                    "message": "The cart changed after the last read-back (or was never read back). Call "
+                               "get_cart_summary, read it back in full, and get an explicit yes."}
+        if not retailer_said_yes:
+            return {"ok": False, "error": "no_explicit_confirmation",
+                    "message": "Do not place the order without a clear yes from the retailer."}
+        for sku, q in self.cart.items():  # stock may have moved since the line was added
+            st = self.store.stock(self.retailer_id, sku)
+            if q > st:
+                return {"ok": False, "error": "stock_changed", "sku_id": sku, "available_stock": st,
+                        "message": "Stock changed since this line was added. Tell the retailer and revise."}
+        r = self.store.retailer(self.retailer_id)
+        c = self._cart_lines()
+        self.order_id = "ORD-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6].upper()
+        order = {
+            "order_id": self.order_id, "call_id": self.call_id,
+            "retailer_id": self.retailer_id, "retailer_name": r["Retailer_Name"],
+            "distributor_id": r["Distributor_ID"],
+            "lines": [{k: l[k] for k in ("sku_id", "product", "qty", "selling_unit", "unit_price_inr", "line_value_inr")}
+                      for l in c["lines"]],
+            "total_value_inr": c["total_value_inr"], "price_basis": "Distributor_Billing_Price_INR",
+            "confirmation_status": "CONFIRMED", "language": self.language,
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
+        }
+        for sku, q in self.cart.items():
+            self.store.decrement_stock(self.retailer_id, sku, q)
+        path = self.store.write_json("orders", self.order_id, order)
+        self.placed_order = order
+        self.outcome = "ORDER_PLACED"  # call stays open: the retailer can still cancel before hanging up
+        return {"ok": True, "order_id": self.order_id, "total_value_inr": c["total_value_inr"],
+                "file": str(path), "instruction": "Thank the retailer and close."}
+
+    # ── Tool 9 ──────────────────────────────────────────────────────────────
+    def cancel_order(self, reason_category: str = "NOT_SHARED", details: str = "",
+                     improvement_suggestion: str = "") -> dict:
+        """Cancel the cart (before confirmation) or the order placed in THIS call, and record why.
+        The reason feeds the insights log so the sales team learns how to improve future orders."""
+        if (e := self._need_verified()):
+            return e
+        cat = str(reason_category).upper().strip()
+        if cat not in CANCEL_REASONS:
+            return {"ok": False, "error": "bad_reason_category", "allowed": sorted(CANCEL_REASONS)}
+        now = datetime.now().isoformat(timespec="seconds")
+        rec = {"id": "CAN-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+               "retailer_id": self.retailer_id, "reason_category": cat, "details": details,
+               "improvement_suggestion": improvement_suggestion, "at": now}
+        if self.order_id and self.placed_order:
+            for line in self.placed_order["lines"]:  # give the stock back to the distributor snapshot
+                self.store.decrement_stock(self.retailer_id, line["sku_id"], -int(line["qty"]))
+            self.placed_order.update({"confirmation_status": "CANCELLED", "cancelled_at": now,
+                                      "cancel_reason": cat, "cancel_details": details})
+            self.store.write_json("orders", self.order_id, self.placed_order)
+            rec.update({"stage": "AFTER_CONFIRMATION", "order_id": self.order_id,
+                        "value_lost_inr": self.placed_order["total_value_inr"]})
+            self.outcome = "ORDER_CANCELLED"
+        elif self.cart:
+            rec.update({"stage": "BEFORE_CONFIRMATION", "value_lost_inr": self._cart_lines()["total_value_inr"],
+                        "lines": [{"sku_id": s, "qty": q} for s, q in self.cart.items()]})
+            self.cart.clear()
+            self.cart_version += 1
+            self.outcome = "CANCELLED_BEFORE_CONFIRM"
+        else:
+            rec["stage"] = "NO_ORDER_IN_CALL"
+            if not self.outcome:
+                self.outcome = "NO_ORDER"
+        self.store.append_jsonl("cancellations", rec)
+        msg = {"AFTER_CONFIRMATION": "The order is cancelled and will not go to the distributor.",
+               "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
+               "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
+                                   "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
+        return {"ok": True, **rec, "message": msg,
+                "instruction": "Confirm the cancellation in one line, thank them for the feedback, offer a callback "
+                               "if it would help, and close politely. Do not push."}
+
+    # ── Tool 6 ──────────────────────────────────────────────────────────────
+    def schedule_callback(self, preferred_time: str, reason: str = "") -> dict:
+        """CS02 / CS09 / CS13 follow-up. Never creates an order."""
+        rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+               "retailer_id": self.retailer_id, "preferred_time": preferred_time, "reason": reason,
+               "language": self.language, "created_at": datetime.now().isoformat(timespec="seconds")}
+        self.store.append_jsonl("callbacks", rec)
+        if not self.outcome:
+            self.outcome = "CALLBACK_SCHEDULED"
+        return {"ok": True, **rec, "instruction": "Confirm the time back to the retailer. Do not push an order."}
+
+    # ── Tool 7 ──────────────────────────────────────────────────────────────
+    def set_do_not_call(self, reason: str = "") -> dict:
+        """CS16. Immediate, and persisted."""
+        self.store.set_dnc(self.retailer_id)
+        self.store.append_jsonl("dnc_updates", {"retailer_id": self.retailer_id, "call_id": self.call_id,
+                                                "reason": reason, "at": datetime.now().isoformat(timespec="seconds")})
+        self.cart.clear()
+        self._finish("DO_NOT_CALL")
+        return {"ok": True, "instruction": "Apologise briefly, confirm they will not be called again, and end the call."}
+
+    # ── Tool 8 ──────────────────────────────────────────────────────────────
+    def log_escalation_or_insight(self, type: str, details: str = "") -> dict:
+        """COMPLAINT | HUMAN_ESCALATION | DISCOUNT_REQUEST | MARKET_INSIGHT | UNCLEAR_INPUT | LANGUAGE_MISMATCH"""
+        t = str(type).upper().strip()
+        allowed = {"COMPLAINT", "HUMAN_ESCALATION", "DISCOUNT_REQUEST", "MARKET_INSIGHT",
+                   "UNCLEAR_INPUT", "LANGUAGE_MISMATCH"}
+        if t not in allowed:
+            return {"ok": False, "error": "bad_type", "allowed": sorted(allowed)}
+        rec = {"id": "ESC-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+               "retailer_id": self.retailer_id, "type": t, "details": details,
+               "at": datetime.now().isoformat(timespec="seconds")}
+        instr = {
+            "COMPLAINT": "Acknowledge and apologise; say the team will follow up. Ask if they still want to order today; do not push.",
+            "HUMAN_ESCALATION": "Agree, offer a callback time from a sales representative (schedule_callback). Do not obstruct.",
+            "DISCOUNT_REQUEST": "Say you cannot offer extra discount; the sales representative will be informed. Prices stay at billing price.",
+            "MARKET_INSIGHT": "Thank them for the information. Do not force an order.",
+            "LANGUAGE_MISMATCH": "Offer a callback from someone who speaks their language.",
+        }
+        if t == "UNCLEAR_INPUT":
+            self.unclear_count += 1
+            if self.unclear_count >= 2:
+                rec["auto_escalated"] = True
+                instr["UNCLEAR_INPUT"] = ("Second failed clarification: apologise, do not add the item, and offer a "
+                                          "callback from a sales representative (CS18).")
+            else:
+                instr["UNCLEAR_INPUT"] = "Ask once more, offering the likely options explicitly."
+        log = "insights" if t == "MARKET_INSIGHT" else "escalations"
+        self.store.append_jsonl(log, rec)
+        return {"ok": True, **rec, "unclear_count": self.unclear_count, "instruction": instr[t]}
+
+    # ── end of call ─────────────────────────────────────────────────────────
+    def _finish(self, outcome: str) -> None:
+        self.ended = True
+        self.outcome = outcome
+
+    def close(self, outcome: str | None = None) -> dict:
+        """Called by the agent runtime when the conversation ends (not an LLM tool)."""
+        if not self.outcome:
+            self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
+        self.ended = True
+        rec = {"call_id": self.call_id, "retailer_id": self.retailer_id, "language": self.language,
+               "started_at": self.started_at, "ended_at": datetime.now().isoformat(timespec="seconds"),
+               "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
+               "tool_calls": len(self.events), "unclear_count": self.unclear_count}
+        self.store.append_jsonl("call_log", rec)
+        return rec
+
+
+TOOL_NAMES = ["verify_retailer_identity", "search_sku_and_stock", "update_cart", "get_cart_summary",
+              "confirm_and_submit_order", "schedule_callback", "set_do_not_call", "log_escalation_or_insight",
+              "cancel_order"]
+
+CANCEL_REASONS = {"ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER", "DELIVERY_ISSUE", "CASH_FLOW",
+                  "WRONG_ITEMS_OR_QTY", "WANTS_SCHEME_OR_DISCOUNT", "OTHER", "NOT_SHARED"}
+
+# Provider-neutral JSON-schema declarations (map 1:1 to Gemini FunctionDeclaration).
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {"name": "verify_retailer_identity",
+     "description": "Call once the person confirms (or denies) they are the named retailer/owner. Unlocks history and recommendations.",
+     "parameters": {"type": "object", "properties": {"is_verified": {"type": "boolean"}}, "required": ["is_verified"]}},
+    {"name": "search_sku_and_stock",
+     "description": "Find Marico SKUs matching what the retailer said (brand, product, pack, colloquial words) with live stock and billing price at their distributor.",
+     "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}},
+    {"name": "update_cart",
+     "description": "Add, update (set NEW TOTAL) or remove a line. Pass the unit exactly as the retailer said it (piece, litre, dozen, box...).",
+     "parameters": {"type": "object", "properties": {
+         "sku_id": {"type": "string"}, "qty": {"type": "number"},
+         "unit": {"type": "string", "description": "unit word the retailer used"},
+         "action": {"type": "string", "enum": ["add", "update", "remove"]}},
+         "required": ["sku_id", "action"]}},
+    {"name": "get_cart_summary",
+     "description": "Get exact lines, billing prices and total for the full read-back. Required before confirming.",
+     "parameters": {"type": "object", "properties": {}}},
+    {"name": "confirm_and_submit_order",
+     "description": "Place the order. Only after a full read-back of the latest cart and an explicit yes.",
+     "parameters": {"type": "object", "properties": {"retailer_said_yes": {"type": "boolean"}}, "required": ["retailer_said_yes"]}},
+    {"name": "schedule_callback",
+     "description": "Log a callback (busy, wants a person, follow-up for remaining quantity). Never creates an order.",
+     "parameters": {"type": "object", "properties": {"preferred_time": {"type": "string"}, "reason": {"type": "string"}},
+                    "required": ["preferred_time"]}},
+    {"name": "set_do_not_call",
+     "description": "Retailer asked not to be called again.",
+     "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}},
+    {"name": "log_escalation_or_insight",
+     "description": "Log COMPLAINT, HUMAN_ESCALATION, DISCOUNT_REQUEST, MARKET_INSIGHT, UNCLEAR_INPUT (each failed clarification) or LANGUAGE_MISMATCH.",
+     "parameters": {"type": "object", "properties": {
+         "type": {"type": "string", "enum": ["COMPLAINT", "HUMAN_ESCALATION", "DISCOUNT_REQUEST", "MARKET_INSIGHT",
+                                             "UNCLEAR_INPUT", "LANGUAGE_MISMATCH"]},
+         "details": {"type": "string"}}, "required": ["type"]}},
+    {"name": "cancel_order",
+     "description": "Retailer wants to cancel the whole order (before or after confirming). Call only after asking why "
+                    "once and offering one fix. Records the reason and their suggestion for doing better.",
+     "parameters": {"type": "object", "properties": {
+         "reason_category": {"type": "string", "enum": ["ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER",
+                                                        "DELIVERY_ISSUE", "CASH_FLOW", "WRONG_ITEMS_OR_QTY",
+                                                        "WANTS_SCHEME_OR_DISCOUNT", "OTHER", "NOT_SHARED"]},
+         "details": {"type": "string", "description": "the retailer's reason in their own words"},
+         "improvement_suggestion": {"type": "string", "description": "what they said would make them order"}},
+         "required": ["reason_category"]}},
+]
+
+
+if __name__ == "__main__":  # quick look: python data_engine.py [R00x]
+    import sys
+    s = DataStore()
+    print("Validation:")
+    for i in s.issues:
+        print("  -", i)
+    eng = DecisionEngine(s)
+    q = eng.call_queue(respect_window=False)
+    print(f"\nCallable retailers (DNC excluded): {len(q)}. Top 5 by urgency:")
+    for r in q[:5]:
+        print(f'  {r["Retailer_ID"]} {r["Retailer_Name"]:<24} lateness={r["lateness"]} urgency={r["urgency"]} '
+              f'window={r["Preferred_Calling_Window"]}')
+    rid = sys.argv[1] if len(sys.argv) > 1 else q[0]["Retailer_ID"]
+    print(f"\nBrief for {rid}:")
+    print(json.dumps(eng.build_brief(rid), indent=2, ensure_ascii=False, default=str))
+    print("Cross-sell:", eng.cross_sell(rid))

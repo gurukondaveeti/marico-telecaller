@@ -1,0 +1,5 @@
+pandas
+openpyxl
+pytest
+google-genai
+sounddevice
