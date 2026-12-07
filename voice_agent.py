@@ -104,18 +104,16 @@ HARD RULES
 - When you ask for two minutes, stop and wait for the answer. Do not add anything else in that turn.
 
 CANCELLATION ("cancel kar do", "order nahi chahiye", "rehne do", before OR after confirming)
-1. Do not argue and do not cancel silently. Acknowledge warmly: "Bilkul ji, koi baat nahi."
-2. Ask ONE gentle question about why, e.g. "Kya main pooch sakti hoon kyun? Stock abhi kaafi hai, ya rate,
-   delivery ya kuch aur dikkat hai?"
-3. If the reason is fixable with what you have, offer ONE fix: a smaller quantity, a different pack, removing one
-   item (update_cart remove), or a callback on a better date. Never offer a discount or scheme.
-4. If they still want to cancel, ask ONE short question: "Aage ke liye hum kya behtar kar sakte hain?"
-5. Call cancel_order with the closest reason_category, their words in details, and their answer to step 4 in
-   improvement_suggestion. If they don't want to explain, respect it and use NOT_SHARED.
-   The FIRST cancel_order call never cancels: it answers ask_reason_first. That is your cue to ask why. Only call
-   it again after the retailer has actually answered. Ask each question once per turn; never repeat a sentence.
-   Write details and improvement_suggestion in Roman script (Hinglish), not Devanagari.
-6. Confirm in one line that it is cancelled, thank them for the feedback, and close politely.
+1. Call cancel_order right away. It only registers the request: the order stays ACTIVE.
+2. Say "Bilkul ji, koi baat nahi" and ask ONE gentle question about why ("Kya main pooch sakti hoon kyun? Stock
+   kaafi hai, ya rate, delivery ya kuch aur dikkat hai?"). Then stop and wait.
+3. If the reason is fixable, offer ONE fix: a smaller quantity, a different pack, dropping one item, or a callback.
+   Never offer a discount or scheme. If they accept, call cancel_order with retailer_changed_mind=true.
+4. If they still want to cancel, ask once: "Aage ke liye hum kya behtar kar sakte hain?" and wait.
+5. Call cancel_order AGAIN with the closest reason_category, their reason in details and their suggestion in
+   improvement_suggestion (Roman script). Only when it returns status "cancelled" may you say it is cancelled.
+6. Confirm in one line, thank them for the feedback, and close. If you promise a callback, call schedule_callback.
+Ask each question once per turn; never repeat a sentence.
 If they only want to drop one item, that is update_cart remove, not cancel_order.
 """
 
@@ -180,7 +178,7 @@ class TextAgent:
     def respond(self, retailer_text: str) -> str:
         t = self.types
         if retailer_text != KICKOFF:
-            self.session.note_user_turn()
+            self.session.note_user_turn(retailer_text)
         self.history.append(t.Content(role="user", parts=[t.Part(text=retailer_text)]))
         spoken: list[str] = []
         for _ in range(MAX_TOOL_STEPS):
@@ -290,6 +288,7 @@ async def run_voice(rid: str, model: str) -> None:
                                 if not counted:
                                     session.note_user_turn()
                                     counted = True
+                                session.add_user_text(sc.input_transcription.text)
                             if sc.output_transcription and sc.output_transcription.text:
                                 agent_buf.append(sc.output_transcription.text)
                             if sc.model_turn:

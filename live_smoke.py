@@ -36,6 +36,7 @@ SCENARIOS = {
     ],
 }
 TURNS = SCENARIOS["order"]
+REPLY_TIMEOUT_S = 25
 
 
 async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
@@ -48,44 +49,56 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
     )
     client = _client()
     print(f"Connecting to {model} ...")
-    async with client.aio.live.connect(model=model, config=config) as live:
-        print("Connected.\n")
-        for turn in [KICKOFF] + turns:
-            if turn != KICKOFF:
-                session.note_user_turn()
-                console_events("user_transcript", {"text": turn})
-            await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=turn)]),
-                                           turn_complete=True)
-            buf, audio_bytes = [], 0
-            waiting = True
-            while waiting:  # after a tool response the model speaks in a NEW turn: keep listening
-                tool_used = False
-                async for msg in live.receive():
-                    if msg.tool_call:
-                        tool_used = True
-                        resps = []
-                        for fc in msg.tool_call.function_calls or []:
-                            args = dict(fc.args or {})
-                            res = session.call_tool(fc.name, args)
-                            console_events("tool", {"name": fc.name, "args": args, "result": res})
-                            resps.append(types.FunctionResponse(id=fc.id, name=fc.name, response=res))
-                        await live.send_tool_response(function_responses=resps)
-                    sc = msg.server_content
-                    if sc:
-                        if sc.output_transcription and sc.output_transcription.text:
-                            buf.append(sc.output_transcription.text)
-                        if sc.model_turn:
-                            for p in sc.model_turn.parts or []:
-                                if p.inline_data and p.inline_data.data:
-                                    audio_bytes += len(p.inline_data.data)
-                        if sc.turn_complete:
-                            break
-                waiting = tool_used
-            console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio_bytes} bytes audio]"})
-            if session.ended:
-                break
-    print("\nCall log:", json.dumps(session.close(), ensure_ascii=False))
-    print("Order:", session.order_id, "| outcome:", session.outcome)
+    try:
+        async with client.aio.live.connect(model=model, config=config) as live:
+            print("Connected.\n")
+            for turn in [KICKOFF] + turns:
+                if turn != KICKOFF:
+                    session.note_user_turn(turn)
+                    console_events("user_transcript", {"text": turn})
+                await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=turn)]),
+                                               turn_complete=True)
+                buf, audio = [], [0]
+
+                async def collect():
+                    waiting = True
+                    while waiting:  # after a tool response the model speaks in a NEW turn: keep listening
+                        tool_used = False
+                        async for msg in live.receive():
+                            if msg.tool_call:
+                                tool_used = True
+                                resps = []
+                                for fc in msg.tool_call.function_calls or []:
+                                    args = dict(fc.args or {})
+                                    res = session.call_tool(fc.name, args)
+                                    console_events("tool", {"name": fc.name, "args": args, "result": res})
+                                    resps.append(types.FunctionResponse(id=fc.id, name=fc.name, response=res))
+                                await live.send_tool_response(function_responses=resps)
+                            sc = msg.server_content
+                            if sc:
+                                if sc.output_transcription and sc.output_transcription.text:
+                                    buf.append(sc.output_transcription.text)
+                                if sc.model_turn:
+                                    for p in sc.model_turn.parts or []:
+                                        if p.inline_data and p.inline_data.data:
+                                            audio[0] += len(p.inline_data.data)
+                                if sc.turn_complete:
+                                    break
+                        waiting = tool_used
+
+                try:
+                    await asyncio.wait_for(collect(), timeout=REPLY_TIMEOUT_S)
+                except asyncio.TimeoutError:  # model went quiet after a tool result: move on, don't hang
+                    buf.append(f"  (no reply within {REPLY_TIMEOUT_S}s)")
+                console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio[0]} bytes audio]"})
+                if session.ended:
+                    break
+    finally:  # always log the call, even if the connection drops
+        print("\nCall log:", json.dumps(session.close(), ensure_ascii=False))
+        print("Order:", session.order_id, "| outcome:", session.outcome)
+        cancels = [e for e in session.events if e["tool"] == "cancel_order"]
+        for e in cancels:
+            print("  cancel_order ->", e["result"].get("status") or e["result"].get("error"))
 
 
 if __name__ == "__main__":

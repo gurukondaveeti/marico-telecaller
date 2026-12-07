@@ -182,27 +182,52 @@ def test_cs17_confirm_requires_fresh_readback(store):
 
 
 def _cancel(s, args):
-    """Retailer says cancel -> agent asks why -> retailer answers -> agent cancels."""
-    s.note_user_turn()                                         # "order cancel kar do"
+    """Retailer says cancel -> agent registers it and asks why -> retailer answers -> agent completes."""
+    s.note_user_turn("order cancel kar do")
     first = s.call_tool("cancel_order", args)
-    assert first["error"] == "ask_reason_first" and not first["ok"]
-    s.note_user_turn()                                         # retailer answers why
+    assert first["ok"] and first["status"] == "cancel_requested_not_done"
+    s.note_user_turn("abhi maal kaafi pada hai")
     return s.call_tool("cancel_order", args)
 
 
 def test_cancel_cannot_skip_asking_why(store):
     s, sku = _placed(store)
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
-    s.note_user_turn()
-    assert s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})["error"] == "ask_reason_first"
-    # agent calls again in the same breath, without the retailer speaking
-    assert s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})["error"] == "wait_for_retailer_answer"
-    assert s.outcome == "ORDER_PLACED"                         # still placed
-    s.note_user_turn()
-    assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["error"] == "details_required"
-    assert s.call_tool("cancel_order", {"reason_category": "NOT_SHARED"})["error"] == "improvement_question_required"
-    r = s.call_tool("cancel_order", {"reason_category": "NOT_SHARED", "improvement_suggestion": "declined"})
-    assert r["ok"] and s.outcome == "ORDER_CANCELLED"
+    s.note_user_turn("cancel kar do")
+    assert s.call_tool("cancel_order", {})["status"] == "cancel_requested_not_done"
+    # agent calls again in the same breath, without the retailer speaking: still not cancelled
+    r = s.call_tool("cancel_order", {"reason_category": "OTHER"})
+    assert r["status"] == "waiting_for_retailer_answer" and r["order_status"] == "PLACED_ACTIVE"
+    s.note_user_turn("rate zyada hai")
+    r = s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH", "details": "rate zyada hai"})
+    assert r["status"] == "cancelled" and s.outcome == "ORDER_CANCELLED"
+    assert r["retailer_words_after_request"] == "rate zyada hai"     # server-captured, not model-written
+
+
+def test_changed_mind_keeps_order(store, tmp_path):
+    s, sku = _placed(store)
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    s.note_user_turn("cancel kar do")
+    s.call_tool("cancel_order", {})
+    s.note_user_turn("achha theek hai, 2 kar do")
+    r = s.call_tool("cancel_order", {"retailer_changed_mind": True})
+    assert r["status"] == "cancel_withdrawn" and s.outcome == "ORDER_PLACED"
+    s.close()
+    assert s.placed_order["confirmation_status"] == "CONFIRMED"
+
+
+def test_unfinished_cancel_completed_at_hang_up(store, tmp_path):
+    s, sku = _placed(store)
+    before = store.stock("R002", sku["SKU_ID"])
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    s.note_user_turn("yeh order cancel kar do")
+    s.call_tool("cancel_order", {})
+    s.note_user_turn("deo bik nahi raha")          # agent never calls cancel_order again
+    s.close()
+    assert s.outcome == "ORDER_CANCELLED" and store.stock("R002", sku["SKU_ID"]) == before
+    rec = json.loads((tmp_path / "cancellations.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert rec["completed_by"] == "SYSTEM_AT_HANG_UP" and rec["needs_human_follow_up"]
+    assert rec["retailer_words_after_request"] == "deo bik nahi raha"
 
 
 def test_call_log_written_once(store, tmp_path):
@@ -248,9 +273,10 @@ def test_cancel_after_confirmation_restores_stock(store, tmp_path):
     assert order["cancel_details"] == "रेट ज़्यादा है"
 
 
-def test_cancel_rejects_unknown_reason(store):
+def test_cancel_unknown_reason_becomes_other(store):
     s = session(store)
-    assert s.call_tool("cancel_order", {"reason_category": "BAD"})["error"] == "bad_reason_category"
+    s.call_tool("update_cart", {"sku_id": in_stock_sku(store, "R002")["SKU_ID"], "qty": 1, "action": "add"})
+    assert _cancel(s, {"reason_category": "BAD", "details": "x"})["reason_category"] == "OTHER"
 
 
 def test_cs18_second_unclear_escalates(store):

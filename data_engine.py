@@ -397,6 +397,7 @@ class CallSession:
     order_id: str | None = None
     placed_order: dict | None = None
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
+    user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     _logged: bool = False
     events: list[dict] = field(default_factory=list)
@@ -428,9 +429,17 @@ class CallSession:
                             "args": args, "result": res})
         return res
 
-    def note_user_turn(self) -> None:
-        """Called by the runtime (voice/text) whenever the retailer says something."""
+    def note_user_turn(self, text: str = "") -> None:
+        """Called by the runtime (voice/text) whenever the retailer starts a new utterance."""
         self.user_turns += 1
+        self.user_texts.append((self.user_turns, text))
+
+    def add_user_text(self, chunk: str) -> None:
+        """Voice transcripts arrive in pieces: extend the current retailer turn."""
+        if not self.user_texts:
+            self.note_user_turn()
+        n, t = self.user_texts[-1]
+        self.user_texts[-1] = (n, t + chunk)
 
     def _need_verified(self) -> dict | None:
         if self.verified is not True:
@@ -696,50 +705,70 @@ class CallSession:
                 "file": str(path), "instruction": "Thank the retailer and close."}
 
     # ── Tool 9 ──────────────────────────────────────────────────────────────
-    def cancel_order(self, reason_category: str = "NOT_SHARED", details: str = "",
-                     improvement_suggestion: str = "") -> dict:
-        """Cancel the cart (before confirmation) or the order placed in THIS call, and record why.
-        The reason feeds the insights log so the sales team learns how to improve future orders."""
+    def cancel_order(self, reason_category: str = "OTHER", details: str = "", improvement_suggestion: str = "",
+                     retailer_changed_mind: bool = False) -> dict:
+        """Cancellation is owned by the server, in two steps.
+        1st call: registers the request. The order stays ACTIVE; the agent is told to ask why.
+        2nd call (after the retailer has spoken again): completes it, or withdraws it if the retailer changed
+        their mind. If the call ends with a request still open, close() completes it and flags it for a human,
+        so an order the retailer asked to cancel never silently goes to the distributor."""
         if (e := self._need_verified()):
             return e
+        if retailer_changed_mind:
+            if not self.pending_cancel:
+                return {"ok": True, "status": "nothing_pending", "order_status": self._order_status()}
+            self.store.append_jsonl("cancellations", {**self._cancel_base("WITHDRAWN", details, improvement_suggestion),
+                                                      "stage": "WITHDRAWN_KEPT_ORDER"})
+            self.pending_cancel = None
+            return {"ok": True, "status": "cancel_withdrawn", "order_status": self._order_status(),
+                    "instruction": "Great: the order stays as it is. Thank them and continue or close."}
         cat = str(reason_category).upper().strip()
         if cat not in CANCEL_REASONS:
-            return {"ok": False, "error": "bad_reason_category", "allowed": sorted(CANCEL_REASONS)}
-        # Two-step guard: the first call only registers the request. The cancellation happens on a later call,
-        # after the retailer has spoken again (answered "why"), so the agent cannot skip the questions.
+            cat = "OTHER"
         if self.pending_cancel is None:
             self.pending_cancel = {"user_turn": self.user_turns, "at": datetime.now().isoformat(timespec="seconds")}
-            return {"ok": False, "error": "ask_reason_first", "cancel_registered": True,
-                    "message": "Not cancelled yet. First acknowledge warmly and ask ONE gentle question about why they "
-                               "want to cancel. Offer one fix if the reason is fixable. If they still want to cancel, "
-                               "ask what Marico could do better. Then call cancel_order again with their reason in "
-                               "details and their suggestion in improvement_suggestion."}
+            return {"ok": True, "status": "cancel_requested_not_done", "order_status": self._order_status(),
+                    "instruction": "The order is NOT cancelled yet and is still active. Say 'Bilkul ji' and ask ONE "
+                                   "gentle question about why. Offer one fix if the reason is fixable. If they still "
+                                   "want to cancel, ask what Marico could do better. After they answer, you MUST call "
+                                   "cancel_order again to complete it (or with retailer_changed_mind=true if they keep "
+                                   "the order). Do not say it is cancelled until cancel_order returns status cancelled."}
         if self.user_turns <= self.pending_cancel["user_turn"]:
-            return {"ok": False, "error": "wait_for_retailer_answer",
-                    "message": "The retailer has not answered since you asked. Ask why, wait for the answer, then call again."}
-        if cat != "NOT_SHARED" and not str(details).strip():
-            return {"ok": False, "error": "details_required",
-                    "message": "Put the retailer's reason, in their words, in details. Use NOT_SHARED only if they "
-                               "declined to say why."}
-        if not str(improvement_suggestion).strip():
-            return {"ok": False, "error": "improvement_question_required",
-                    "message": "Before cancelling, ask once: what could Marico do better so they would order? Put "
-                               "their answer in improvement_suggestion (write 'declined' if they would not say)."}
+            return {"ok": True, "status": "waiting_for_retailer_answer", "order_status": self._order_status(),
+                    "instruction": "Still not cancelled. Ask why and wait for the retailer to answer, then call again."}
+        return self._complete_cancel(cat, details, improvement_suggestion)
+
+    def _order_status(self) -> str:
+        if self.order_id and self.placed_order and self.placed_order.get("confirmation_status") == "CANCELLED":
+            return "CANCELLED"
+        return "PLACED_ACTIVE" if self.order_id else ("CART_OPEN" if self.cart else "NO_ORDER")
+
+    def _retailer_words_since(self, turn: int) -> str:
+        return " | ".join(t for n, t in self.user_texts if n > turn and t.strip())
+
+    def _cancel_base(self, cat: str, details: str, improvement: str) -> dict:
+        since = self.pending_cancel["user_turn"] if self.pending_cancel else self.user_turns
+        return {"id": "CAN-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+                "retailer_id": self.retailer_id, "reason_category": cat, "details": details,
+                "improvement_suggestion": improvement,
+                "retailer_words_after_request": self._retailer_words_since(since),  # server-captured evidence
+                "at": datetime.now().isoformat(timespec="seconds")}
+
+    def _complete_cancel(self, cat: str, details: str, improvement: str, auto: bool = False) -> dict:
         now = datetime.now().isoformat(timespec="seconds")
-        rec = {"id": "CAN-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
-               "retailer_id": self.retailer_id, "reason_category": cat, "details": details,
-               "improvement_suggestion": improvement_suggestion, "at": now}
-        rec["asked_at_turn"], rec["answered_by_turn"] = self.pending_cancel["user_turn"], self.user_turns
+        rec = self._cancel_base(cat, details, improvement)
+        if auto:
+            rec.update({"completed_by": "SYSTEM_AT_HANG_UP", "needs_human_follow_up": True})
         self.pending_cancel = None
         if self.order_id and self.placed_order:
             cancelled = {**self.placed_order, "confirmation_status": "CANCELLED", "cancelled_at": now,
-                         "cancel_reason": cat, "cancel_details": details}
+                         "cancel_reason": cat, "cancel_details": details or rec["retailer_words_after_request"]}
             self.store.write_json("orders", self.order_id, cancelled)  # file first, then stock
             self.placed_order = cancelled
             for line in cancelled["lines"]:  # give the stock back to the distributor snapshot
                 self.store.decrement_stock(self.retailer_id, line["sku_id"], -int(line["qty"]))
             rec.update({"stage": "AFTER_CONFIRMATION", "order_id": self.order_id,
-                        "value_lost_inr": self.placed_order["total_value_inr"]})
+                        "value_lost_inr": cancelled["total_value_inr"]})
             self.outcome = "ORDER_CANCELLED"
         elif self.cart:
             rec.update({"stage": "BEFORE_CONFIRMATION", "value_lost_inr": self._cart_lines()["total_value_inr"],
@@ -756,9 +785,9 @@ class CallSession:
                "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
                "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
                                    "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
-        return {"ok": True, **rec, "message": msg,
-                "instruction": "Confirm the cancellation in one line, thank them for the feedback, offer a callback "
-                               "if it would help, and close politely. Do not push."}
+        return {"ok": True, "status": "cancelled", **rec, "message": msg,
+                "instruction": "Now confirm in one line that it is cancelled, thank them for the feedback. If you "
+                               "promise a callback, call schedule_callback. Never promise schemes. Close politely."}
 
     # ── Tool 6 ──────────────────────────────────────────────────────────────
     def schedule_callback(self, preferred_time: str, reason: str = "") -> dict:
@@ -821,6 +850,8 @@ class CallSession:
         if self._logged:
             return {"call_id": self.call_id, "outcome": self.outcome, "already_logged": True}
         self._logged = True
+        if self.pending_cancel and self.verified:  # retailer asked to cancel; the agent never completed it
+            self._complete_cancel("NOT_CAPTURED", "", "", auto=True)
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True
@@ -838,6 +869,7 @@ TOOL_NAMES = ["verify_retailer_identity", "search_sku_and_stock", "update_cart",
 
 CANCEL_REASONS = {"ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER", "DELIVERY_ISSUE", "CASH_FLOW",
                   "WRONG_ITEMS_OR_QTY", "WANTS_SCHEME_OR_DISCOUNT", "OTHER", "NOT_SHARED"}
+# NOT_CAPTURED is used only by the system when a requested cancel is completed at hang-up.
 
 # Provider-neutral JSON-schema declarations (map 1:1 to Gemini FunctionDeclaration).
 TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -874,16 +906,18 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
                                              "UNCLEAR_INPUT", "LANGUAGE_MISMATCH"]},
          "details": {"type": "string"}}, "required": ["type"]}},
     {"name": "cancel_order",
-     "description": "Retailer wants to cancel the whole order (before or after confirming). Two steps: the first call "
-                    "registers the request and tells you to ask why; call again after the retailer has answered. "
-                    "Records the reason and their suggestion for doing better.",
+     "description": "Retailer wants to cancel the whole order (before or after confirming). Call it as soon as they "
+                    "ask: the first call only registers the request (order stays active) and tells you to ask why. "
+                    "Call it AGAIN after they answer to complete it, or with retailer_changed_mind=true if they keep "
+                    "the order. Records their reason and suggestion for doing better.",
      "parameters": {"type": "object", "properties": {
          "reason_category": {"type": "string", "enum": ["ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER",
                                                         "DELIVERY_ISSUE", "CASH_FLOW", "WRONG_ITEMS_OR_QTY",
                                                         "WANTS_SCHEME_OR_DISCOUNT", "OTHER", "NOT_SHARED"]},
          "details": {"type": "string", "description": "the retailer's reason in their own words"},
-         "improvement_suggestion": {"type": "string", "description": "what they said would make them order"}},
-         "required": ["reason_category"]}},
+         "improvement_suggestion": {"type": "string", "description": "what they said would make them order"},
+         "retailer_changed_mind": {"type": "boolean", "description": "true if, after the fix you offered, they keep the order"}},
+         "required": []}},
 ]
 
 
