@@ -78,3 +78,23 @@ def test_prompt_follows_every_language_switch(tmp_path):
     p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
     assert "MOST RECENT sentence" in p and "Telugu" in p
     assert "Do not wait for them" in p and "EXAMPLES of tone only" in p
+
+
+def test_language_detection_script_and_latin(tmp_path):
+    from voice_agent import observe_language
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")          # home language Hindi
+    assert observe_language(s, "Haan bolo, do minute hai.") is None
+    assert observe_language(s, "సెట్ వెట్ డియో నాలుగు పీసులు కావాలి.") == "Telugu"
+    assert observe_language(s, "ఇంతే, ఇంకేమీ వద్దు.") is None       # still Telugu: no repeat note
+    assert observe_language(s, "Okay, thank you. When will it be delivered?") == "English"
+    assert observe_language(s, "Theek hai, kal bhej dena bhai.") == "Hindi"
+    assert [x["to"] for x in s.language_switches] == ["Telugu", "English", "Hindi"]
+
+
+def test_text_mode_tells_model_about_switch(tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    client = FakeClient([_resp(types.Part(text="సరే అండి."))])
+    a = TextAgent(s, client=client, model="fake")
+    a.respond("సెట్ వెట్ డియో నాలుగు పీసులు కావాలి.")
+    sent = client.models.calls[-1].parts[0].text
+    assert sent.startswith("[Note: the retailer is now speaking Telugu.")

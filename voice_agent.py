@@ -156,6 +156,53 @@ def _client():
 EventFn = Callable[[str, dict], None]
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Language switching: detect from what the retailer actually said, then tell the model explicitly.
+# data_engine.detect_script_language() covers Indic scripts; Latin text is ambiguous (English vs romanised
+# Hindi), so a small word-list check decides those two.
+# ─────────────────────────────────────────────────────────────────────────────
+_EN_WORDS = {"the", "is", "are", "was", "will", "when", "what", "where", "how", "why", "please", "can", "could",
+             "you", "your", "it", "be", "thank", "thanks", "okay", "need", "want", "my", "i", "we", "do", "does",
+             "not", "no", "yes", "and", "but", "this", "that", "have", "has", "give", "send", "much", "many",
+             "delivered", "delivery", "speak", "english", "tell", "me", "of", "to", "for", "with", "fine", "good"}
+_HI_WORDS = {"hai", "hain", "haan", "nahi", "nahin", "kar", "karo", "karna", "kya", "kyun", "mein", "main", "ka",
+             "ki", "ke", "aur", "bas", "theek", "thik", "accha", "achha", "chahiye", "dena", "de", "do", "ji", "bhai",
+             "raha", "rahi", "hoon", "hu", "abhi", "kitna", "kab", "yeh", "woh", "toh", "bolo", "batao", "wala",
+             "wale", "kal", "aaj", "pada", "liye", "diya", "dijiye", "kijiye", "hindi"}
+
+
+def _latin_language(text: str) -> str | None:
+    import re
+    words = re.findall(r"[a-z']+", text.lower())
+    if len(words) < 3:
+        return None
+    en = sum(w in _EN_WORDS for w in words) - sum(w == "do" for w in words)  # "do" is common to both
+    hi = sum(w in _HI_WORDS for w in words)
+    if en >= 2 and hi == 0:
+        return "English"
+    if hi >= 2 and en <= 0:
+        return "Hindi"
+    return None
+
+
+def observe_language(session: CallSession, text: str) -> str | None:
+    """Return the retailer's new language if this utterance switched it (and record it on the session)."""
+    lang = session.observe_language(text)  # Indic scripts (Telugu, Tamil, Devanagari...)
+    if lang:
+        return lang
+    lat = _latin_language(text)
+    if lat and lat != session.language:
+        session.language_switches.append({"turn": session.user_turns, "from": session.language, "to": lat,
+                                          "at": datetime.now().isoformat(timespec="seconds")})
+        session.language = lat
+        return lat
+    return None
+
+
+def language_note(lang: str) -> str:
+    return f"[Note: the retailer is now speaking {lang}. Reply only in {lang} from now on, until they switch again.]"
+
+
 def console_events(kind: str, data: dict) -> None:
     if kind == "tool":
         res = data["result"]
@@ -165,6 +212,8 @@ def console_events(kind: str, data: dict) -> None:
         print(f"Retailer: {data['text']}")
     elif kind == "agent_transcript":
         print(f"Agent:    {data['text']}")
+    elif kind == "language":
+        print(f"    \033[90m[language] retailer switched to {data['lang']}\033[0m")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -193,9 +242,12 @@ class TextAgent:
 
     def respond(self, retailer_text: str) -> str:
         t = self.types
+        model_text = retailer_text
         if retailer_text != KICKOFF:
             self.session.note_user_turn(retailer_text)
-        self.history.append(t.Content(role="user", parts=[t.Part(text=retailer_text)]))
+            if (lang := observe_language(self.session, retailer_text)):
+                model_text = language_note(lang) + " " + retailer_text
+        self.history.append(t.Content(role="user", parts=[t.Part(text=model_text)]))
         spoken: list[str] = []
         for _ in range(MAX_TOOL_STEPS):
             resp = self.client.models.generate_content(model=self.model, contents=self.history, config=self.config)
@@ -291,6 +343,7 @@ async def run_voice(rid: str, model: str) -> None:
             async def receive():
                 user_buf, agent_buf = [], []
                 counted = False  # one retailer turn per utterance
+                lang_noted = False  # at most one language note per retailer turn
                 while True:
                     async for msg in live.receive():
                         sc = msg.server_content
@@ -305,6 +358,14 @@ async def run_voice(rid: str, model: str) -> None:
                                     session.note_user_turn()
                                     counted = True
                                 session.add_user_text(sc.input_transcription.text)
+                                heard = "".join(user_buf)
+                                if not lang_noted and sum(ch.isalpha() for ch in heard) >= 8:
+                                    if (lang := observe_language(session, heard)):
+                                        lang_noted = True
+                                        console_events("language", {"lang": lang})
+                                        await live.send_client_content(
+                                            turns=types.Content(role="user", parts=[types.Part(text=language_note(lang))]),
+                                            turn_complete=False)
                             if sc.output_transcription and sc.output_transcription.text:
                                 agent_buf.append(sc.output_transcription.text)
                             if sc.model_turn:
@@ -316,8 +377,10 @@ async def run_voice(rid: str, model: str) -> None:
                                     console_events("user_transcript", {"text": "".join(user_buf).strip()})
                                 if agent_buf:
                                     console_events("agent_transcript", {"text": "".join(agent_buf).strip()})
+                                    session.note_agent_text("".join(agent_buf))
                                 user_buf, agent_buf = [], []
                                 counted = False
+                                lang_noted = False
                                 if session.ended:
                                     done.set()
                                     return

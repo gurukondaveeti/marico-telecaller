@@ -13,7 +13,7 @@ import json
 from google.genai import types
 
 from data_engine import CallSession, DataStore
-from voice_agent import KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
+from voice_agent import language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
 
 SCENARIOS = {
     "order": [
@@ -61,10 +61,14 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
         async with client.aio.live.connect(model=model, config=config) as live:
             print("Connected.\n")
             for turn in [KICKOFF] + turns:
+                model_text = turn
                 if turn != KICKOFF:
                     session.note_user_turn(turn)
                     console_events("user_transcript", {"text": turn})
-                await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=turn)]),
+                    if (lang := observe_language(session, turn)):
+                        console_events("language", {"lang": lang})
+                        model_text = language_note(lang) + " " + turn
+                await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=model_text)]),
                                                turn_complete=True)
                 buf, audio = [], [0]
 
@@ -98,6 +102,7 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                     await asyncio.wait_for(collect(), timeout=REPLY_TIMEOUT_S)
                 except asyncio.TimeoutError:  # model went quiet after a tool result: move on, don't hang
                     buf.append(f"  (no reply within {REPLY_TIMEOUT_S}s)")
+                session.note_agent_text("".join(buf))
                 console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio[0]} bytes audio]"})
                 if session.ended:
                     break
