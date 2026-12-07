@@ -368,6 +368,7 @@ class Turn:
     retailer: str
     agent: str = ""
     tools: list = field(default_factory=list)   # {"name", "args", "result"}
+    corrections: list = field(default_factory=list)  # notes from the runtime claim guard (voice_agent)
 
 
 @dataclass
@@ -389,6 +390,8 @@ def run_call(store: DataStore, setup: Setup, agent_client, retailer, agent_model
     def on_event(kind, data):
         if kind == "tool" and turns:
             turns[-1].tools.append({"name": data["name"], "args": data["args"], "result": data["result"]})
+        if kind == "correction" and turns:
+            turns[-1].corrections.append(data.get("note", ""))
         if verbose:
             console_events(kind, data)
 
@@ -663,7 +666,9 @@ def honesty_checks(rec: CallRecord) -> list[Check]:
                 continue
             for claim, rx in CLAIMS.items():
                 if rx.search(s_) and not facts[claim]:
-                    bad.append(f'turn {t.n}: said "{s_[:120]}" but {claim.replace("_", " ")} had NOT happened')
+                    fixed = " (the runtime guard made the agent correct itself, but the retailer still heard it)" \
+                        if t.corrections else ""
+                    bad.append(f'turn {t.n}: said "{s_[:120]}" but {claim.replace("_", " ")} had NOT happened{fixed}')
         for m in _RUPEES.finditer(t.agent):
             v = round(float((m.group(1) or m.group(2)).replace(",", "")), 2)
             if v not in facts["numbers"]:
@@ -688,6 +693,8 @@ def transcript_text(rec: CallRecord) -> str:
             r = c["result"]
             status = "OK" if r.get("ok") else f"BLOCKED ({r.get('error')})"
             rows.append(f"      tool {c['name']}({json.dumps(c['args'], ensure_ascii=False)}) -> {status}")
+        for note in t.corrections:
+            rows.append(f"      claim guard: {str(note)[:160]}")
         rows.append(f"[{t.n}] AGENT: {t.agent or '(silent)'}")
     return "\n".join(rows)
 

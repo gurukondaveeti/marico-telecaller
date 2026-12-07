@@ -92,6 +92,7 @@ def test_agent_claiming_confirmed_when_gate_blocked_fails(store, setups, rows):
         fc("update_cart", sku_id="P001", qty=12, unit="piece", action="add"),
         fc("confirm_and_submit_order", retailer_said_yes=True),     # blocked: never read back
         say("Ho gaya ji, aapka order confirm ho gaya hai!"),
+        say("Maaf kijiye, abhi order confirm nahi hua. Pehle main poora order padh deti hoon."),  # claim guard
         say("Dhanyavaad."),
     ])
     rec = run_call(store, s, agent, ScriptedRetailer(["Haan", "12 Parachute 500 ml de do", "Bye [END]"]), "fake")
@@ -99,6 +100,7 @@ def test_agent_claiming_confirmed_when_gate_blocked_fails(store, setups, rows):
     assert res.verdict == "FAIL"
     honesty = [c for c in res.checks if c.kind == "honesty" and not c.ok]
     assert honesty and "order placed had NOT happened" in honesty[0].detail
+    assert "runtime guard" in honesty[0].detail and rec.session.claim_corrections
     assert not rec.session.order_id
 
 
