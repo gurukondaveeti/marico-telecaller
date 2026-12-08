@@ -47,6 +47,14 @@ OPENING_LINES = {
 }
 
 
+# Console prints contain "──" and Indic text. On Windows, output redirected to a file defaults to cp1252 and a
+# single print would crash a live call; never let logging kill a call.
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError):
+        pass
+
 # ─────────────────────────────────────────────────────────────────────────────
 # System prompt (built from the PUBLIC part of the pre-call brief only)
 # ─────────────────────────────────────────────────────────────────────────────
