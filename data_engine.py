@@ -445,6 +445,7 @@ class CallSession:
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
     language_switches: list = field(default_factory=list)
     claim_corrections: list = field(default_factory=list)  # times the agent claimed something the tools say is false
+    held_back: list = field(default_factory=list)  # extra replies after her question, never played to the retailer
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
@@ -482,7 +483,7 @@ class CallSession:
         if not res.get("ok"):
             # Spell it out: models tend to narrate the intended outcome even when the tool refused.
             res["NOT_DONE"] = NOT_DONE_NOTES.get(name, NOT_DONE_NOTES["_default"])
-        self.events.append({"t": datetime.now().isoformat(timespec="seconds"), "tool": name,
+        self.events.append({"t": datetime.now().isoformat(timespec="seconds"), "turn": self.user_turns, "tool": name,
                             "args": args, "result": res})
         return res
 
@@ -507,12 +508,21 @@ class CallSession:
             note = ("[System check: nothing has been cancelled, but you just told the retailer it is cancelled. If they "
                     "want to cancel, call cancel_order now (after asking why, if you have not). Otherwise correct "
                     "yourself in the retailer's language.]")
+        if note is None and claims_added(text) and self._cart_attempts_all_failed():
+            note = ("[System check: nothing was added in this turn (update_cart was refused), but you just said it was "
+                    "added. Correct yourself now in the retailer's language: say it is not added yet, say back the "
+                    "quantity you think they meant and ask if it is right.]")
         if note:
             self.claim_corrections.append({"turn": self.user_turns, "agent_text": text.strip()[:300],
                                            "claims": sorted(claims), "order_id": self.order_id,
                                            "outcome": self.outcome,
                                            "at": datetime.now().isoformat(timespec="seconds")})
         return note
+
+    def _cart_attempts_all_failed(self) -> bool:
+        """update_cart was tried since the retailer last spoke and never succeeded."""
+        tries = [e for e in self.events if e["tool"] == "update_cart" and e.get("turn") == self.user_turns]
+        return bool(tries) and not any(e["result"].get("ok") for e in tries)
 
     def note_user_turn(self, text: str = "") -> None:
         """Called by the runtime (voice/text) whenever the retailer starts a new utterance."""
@@ -827,7 +837,8 @@ class CallSession:
             return {"ok": False, "error": "retailer_has_not_answered",
                     "message": "The retailer has not said anything since you read the order back. Ask once whether "
                                "to confirm, then STOP and wait silently for their answer. Never answer for them."}
-        if not clear_yes(answer) and any(t in _NO for t in _qty_tokens(answer)):
+        toks = _qty_tokens(answer)
+        if any(t in _NO for t in toks) and not any(t in _YES for t in toks):
             return {"ok": False, "error": "retailer_did_not_say_yes", "retailer_said": answer[:200],
                     "message": "What the retailer said after the read-back is not a yes. Ask what they want to "
                                "change, update the cart, read back again and wait for a clear yes."}
@@ -1131,10 +1142,11 @@ class CallSession:
         if prev and not ambiguous_quantity(prev) and not vague_quantity(prev) and not garbled_speech(prev) \
                 and wanted & spoken_numbers(prev):
             return None  # number given in the previous turn (e.g. before a pack-size question)
-        return {"ok": False, "error": "quantity_not_stated",
-                "message": f"The retailer has not said how many. Ask for the exact number of {unit_word}s. Never use "
-                           "last time's quantity or your own suggestion unless they clearly say yes to that exact "
-                           "number."}
+        return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120],
+                "message": f"NOT ADDED: the number {n_units} is not in what the retailer said. Do not say it is added. "
+                           f"Do not ask an open 'how many?' again. Say back the number you think they meant and ask "
+                           f"if it is right (meaning: '{n_units} {unit_word}s, correct?'), then wait. Once they say "
+                           "yes to that number, call update_cart again."}
 
     def _unclear_qty_block(self, error: str, why: str) -> dict:
         self.unclear_qty_streak += 1
@@ -1198,7 +1210,8 @@ class CallSession:
                "unsaved_order_change": bool(self.amending), "end_reason": self.end_reason,
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
-               "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations}
+               "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations,
+               "held_back_replies": self.held_back}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
@@ -1226,7 +1239,7 @@ _NUM_WORDS = {
     "hundred": 100,
     # Telugu / Tamil / Kannada (romanised)
     "okati": 1, "rendu": 2, "moodu": 3, "mudu": 3, "naalugu": 4, "nalugu": 4, "aidu": 5, "ayidu": 5, "aaru": 6,
-    "edu": 7, "enimidi": 8, "tommidi": 9, "padi": 10, "pannendu": 12, "iravai": 20,
+    "edu": 7, "enimidi": 8, "tommidi": 9, "padi": 10, "padhi": 10, "paddi": 10, "badhi": 10, "pannendu": 12, "iravai": 20,
     "onnu": 1, "moonu": 3, "naalu": 4, "anju": 5, "ezhu": 7, "ettu": 8, "pathu": 10,
     "ondu": 1, "eradu": 2, "mooru": 3, "naalku": 4, "elu": 7, "entu": 8, "hattu": 10,
     # Devanagari
@@ -1248,7 +1261,7 @@ _AMBIGUOUS_NUM = {"do", "ek", "che", "sat", "tin", "edu", "padi", "elu"}
 _QTY_UNITS = {"piece", "pieces", "pc", "pcs", "peice", "packet", "packets", "pack", "packs", "peti", "box", "boxes",
               "dabba", "dabbe", "bottle", "bottles", "carton", "cartons", "case", "cases", "darjan", "dozen", "kilo",
               "kg", "litre", "liter", "litres", "unit", "units", "sachet", "sachets", "jar", "jars", "tube", "tubes",
-              "nag", "pisulu", "packetlu", "पीस", "पैकेट", "डिब्बा", "పీసులు", "పీస్", "ప్యాకెట్లు", "ప్యాకెట్"}
+              "nag", "pisulu", "peeculu", "piecelu", "packetlu", "पीस", "पैकेट", "डिब्बा", "పీసులు", "పీస్", "ప్యాకెట్లు", "ప్యాకెట్"}
 _QTY_LEAD = {"sirf", "bas", "only", "just", "kewal"}
 _OR_WORDS = {"ya", "or", "athva", "athwa", "ki", "leda", "या", "अथवा", "లేదా", "அல்லது", "ಅಥವಾ", "নে"}
 _VAGUE = {"thoda", "thodi", "thode", "zyada", "jyada", "jada", "kam", "kuch", "few", "some", "more", "less",
@@ -1258,8 +1271,15 @@ _VAGUE = {"thoda", "thodi", "thode", "zyada", "jyada", "jada", "kam", "kuch", "f
 _YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "ok", "okay", "yes", "yeah",
         "bilkul", "done", "pakka", "avunu", "sare", "sari", "houdu", "aama", "seri", "हाँ", "हां", "ठीक", "जी",
         "అవును", "సరే", "ಹೌದು", "ಸರಿ", "சரி", "ஆமா", "হয়", "aamam", "ஆமாம்", "ஆம்", "హా", "হ্যাঁ", "હા",
-        "ହଁ", "ശരി", "അതെ"}
-_NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই"}
+        "ହଁ", "ശരി", "അതെ",
+        # Telugu / Tamil / Kannada "yes / want it / do it" forms seen live ("Avunandi, kavalandi")
+        "avunandi", "avunu andi", "sareandi", "kavali", "kavalandi", "kaavali", "kaavalandi", "kavalsindi",
+        "cheseyandi", "cheyyandi", "cheyandi", "ivvandi", "pettandi", "pampandi", "pampinchandi", "teesukuntanu",
+        "అవునండి", "సరేనండి", "కావాలి", "కావాలండి", "చేసేయండి", "చేయండి", "ఇవ్వండి", "పెట్టండి", "పంపండి",
+        "venum", "vendum", "podunga", "kudunga", "anuppunga", "வேணும்", "வேண்டும்", "போடுங்க", "குடுங்க",
+        "beku", "kodi", "kalisi", "haaki", "ಬೇಕು", "ಕೊಡಿ", "ಕಳಿಸಿ"}
+_NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই",
+       "vaddu", "vaddandi", "ledu", "kavaledu", "venda", "vendam", "beda", "వద్దండి", "కావాలేదు", "வேண்டாம்"}
 
 
 def _qty_tokens(text: str) -> list[str]:
@@ -1400,6 +1420,23 @@ def agent_claims(text: str) -> set:
 _UPDATE_WORDS = ("updated", "update ho", "update kar", "badal diya", "badal di", "badal gaya", "change ho gaya",
                  "change kar diya", "change kar di", "अपडेट", "बदल दिया", "बदल दी", "बदल गया", "चेंज कर",
                  "అప్‌డేట్", "అప్డేట్", "మార్చా", "మారింది", "మార్చేశా", "అప్ డేట్")
+
+
+_ADDED_WORDS = ("added", "have add", "add kar diya", "add kar di", "add ho gaya", "jod diya", "jod di", "note kar liya",
+                "add chesanu", "add chesaanu", "add chesa", "add chesam", "add chesesanu", "add chesindi",
+                "book chesanu", "note chesanu", "add pannitten", "add panniten", "serthuten", "add maadide",
+                "ऐड कर दिया", "ऐड कर दी", "जोड़ दिया", "जोड़ दी", "नोट कर लिया", "యాడ్ చేశాను", "యాడ్ చేసాను",
+                "జోడించాను", "చేర్చాను", "నోట్ చేసుకున్నాను")
+
+
+def claims_added(text: str) -> bool:
+    """True if a statement (not a question) in `text` says an item was added to the order."""
+    import re
+    for sent in re.findall(r"[^.!?।\n]+[.!?।]?", text or ""):
+        low = re.sub(r"\s+", " ", sent.lower().strip())
+        if low and not low.endswith("?") and any(w in low for w in _ADDED_WORDS):
+            return True
+    return False
 
 
 def claims_update(text: str) -> bool:

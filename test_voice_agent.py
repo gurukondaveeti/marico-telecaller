@@ -315,9 +315,125 @@ def test_silence_after_the_order_waits_for_the_retailer(tmp_path):
     assert hangup_delay(s, "Selavu andi, manchi roju!") == HANGUP_AFTER_S
 
 
-def test_talking_alone_and_speaking_only_as_priya(tmp_path):
-    from voice_agent import talking_alone, WAIT_NOTE
-    assert not talking_alone(1) and talking_alone(2)
-    assert "never answer for them" in WAIT_NOTE
+def test_one_reply_holds_back_everything_after_a_question():
+    from voice_agent import one_reply
+    heard, held = one_reply(["Sare andi, chustunnanu.", "Enni packets kavali?", "Enni packets kavali andi?",
+                             "Yes andi, confirm cheyavachu."])
+    assert heard == "Sare andi, chustunnanu. Enni packets kavali?" and len(held) == 2
+    assert one_reply(["Noted.", "Anything else?"]) == ("Noted. Anything else?", [])
+
+
+def test_prompt_says_she_speaks_only_as_priya(tmp_path):
     p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
     assert "Never say the retailer's part" in p
+
+
+# ── Voice loop replay (fake Gemini Live + fake sound card) ──────────────────
+def _msg(**kw):
+    from types import SimpleNamespace as NS
+    sc = None
+    if any(k in kw for k in ("heard", "said", "audio", "done")):
+        sc = NS(interrupted=False,
+                input_transcription=NS(text=kw["heard"]) if "heard" in kw else None,
+                output_transcription=NS(text=kw["said"]) if "said" in kw else None,
+                model_turn=NS(parts=[NS(inline_data=NS(data=kw["audio"]))]) if "audio" in kw else None,
+                turn_complete=kw.get("done", False))
+    tc = None
+    if "tool" in kw:
+        name, args = kw["tool"]
+        tc = NS(function_calls=[NS(id="fc-" + name, name=name, args=args)])
+    return NS(server_content=sc, tool_call=tc)
+
+
+def _replay(monkeypatch, session, script):
+    """Runs run_voice against a scripted Live session. Returns (audio chunks played, call log)."""
+    import asyncio
+    import sys
+    from types import SimpleNamespace as NS
+    import voice_agent
+
+    played = []
+
+    class _Stream:
+        def __init__(self, *a, **k): pass
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def write(self, data): played.append(bytes(data))
+
+    monkeypatch.setitem(sys.modules, "sounddevice", NS(RawInputStream=_Stream, RawOutputStream=_Stream))
+    script_done = asyncio.Event()
+
+    class _Live:
+        async def send_client_content(self, **k): pass
+        async def send_realtime_input(self, **k): pass
+        async def send_tool_response(self, **k): pass
+        async def receive(self):
+            for m in script:
+                yield m
+                await asyncio.sleep(0)
+            script_done.set()
+            await asyncio.Event().wait()
+
+    class _Connect:
+        async def __aenter__(self): return _Live()
+        async def __aexit__(self, *a): return False
+
+    monkeypatch.setattr(voice_agent, "_client", lambda: NS(aio=NS(live=NS(connect=lambda **k: _Connect()))))
+    monkeypatch.setattr(voice_agent, "print", lambda *a, **k: None, raising=False)
+
+    async def go():
+        stop = asyncio.Event()
+        async def stopper():
+            await script_done.wait()
+            await asyncio.sleep(0.3)
+            stop.set()
+        t = asyncio.create_task(stopper())
+        rec = await voice_agent.run_voice(session.retailer_id, "fake-live", on_event=lambda *a: None,
+                                          session=session, stop=stop)
+        await t
+        return rec
+
+    return played, asyncio.run(go())
+
+
+def test_voice_replay_of_call_1c55f6b1_one_reply_and_no_self_yes(monkeypatch, tmp_path):
+    """Live CALL-1C55F6B1: after one retailer sentence she spoke four more times (repeat read-back, the retailer's
+    'yes' in her voice, 'confirmed', goodbye) and the order was placed. Replayed: only the first reply is played,
+    the order is not placed and the call stays open."""
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    sku = "P001"
+    script = [
+        _msg(said="Namaskaram andi, idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(heard="Yes, yes."), _msg(tool=("verify_retailer_identity", {"is_verified": True})),
+        _msg(said="Dhanyavadalu andi. Enni packets kavali?", audio=b"ask"), _msg(done=True),
+        _msg(heard="50 packets."), _msg(tool=("update_cart", {"sku_id": sku, "qty": 50, "action": "add"})),
+        _msg(tool=("get_cart_summary", {})),
+        _msg(said="Parachute 50 packets, total vachindi. Confirm cheyamantara?", audio=b"readback"), _msg(done=True),
+        _msg(said="Parachute 50 packets. Confirm cheyamantara?", audio=b"repeat"), _msg(done=True),
+        _msg(said="Yes andi, order confirm cheyavachu.", audio=b"selfyes"),
+        _msg(tool=("confirm_and_submit_order", {"retailer_said_yes": True})), _msg(done=True),
+        _msg(said="Mee order confirm ayindi. Inkemaina kavala?", audio=b"confirmed"),
+        _msg(tool=("end_call", {"reason": "done"})), _msg(done=True),
+        _msg(said="Selavu andi!", audio=b"bye"), _msg(done=True),
+    ]
+    played, rec = _replay(monkeypatch, s, script)
+    assert played == [b"open", b"ask", b"readback"]
+    assert s.order_id is None and s.end_reason is None             # her own "yes" placed nothing, no end_call
+    assert [e for e in s.events if e["tool"] == "end_call"][0]["result"]["ok"] is False
+    assert [h["text"][:12] for h in s.held_back] == ["Parachute 50", "Yes andi, or", "Mee order co", "Selavu andi!"]
+    confirm = [e for e in s.events if e["tool"] == "confirm_and_submit_order"][0]
+    assert confirm["result"]["error"] == "retailer_has_not_answered"
+    assert rec["held_back_replies"] == s.held_back
+
+
+def test_voice_replay_retailer_answer_reopens_her_voice(monkeypatch, tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    script = [
+        _msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(said="Idi Kumar Stores na andi?", audio=b"dup"), _msg(done=True),
+        _msg(heard="Avunandi."), _msg(tool=("verify_retailer_identity", {"is_verified": True})),
+        _msg(said="Dhanyavadalu andi.", audio=b"thanks"), _msg(done=True),
+        _msg(said="Rendu nimishalu unda?", audio=b"two-min"), _msg(done=True),
+    ]
+    played, _ = _replay(monkeypatch, s, script)
+    assert played == [b"open", b"thanks", b"two-min"]

@@ -648,3 +648,37 @@ def test_retailer_goodbye_ends_at_once(store):
     s.note_user_turn("haan, confirm karo, bye")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     assert s.call_tool("end_call", {"reason": "retailer said bye"})["ok"]
+
+
+def test_telugu_yes_and_padhi_are_understood(store):
+    """Live CALL-45C9AAB8: 'Avunandi, kavalandi' to 'last time 6 pieces, want them?' and 'badhi (padhi) cheseyandi'
+    were both blocked, and she kept re-asking 'how many?'."""
+    s = session(store)
+    sku = in_stock_sku(store, "R002", 12)["SKU_ID"]
+    s.note_user_turn("Matladudam andi")
+    s.note_agent_text("Poyinasari meeru aaru peeculu teesukunnaru. Ippudu kavala andi?")
+    s.note_user_turn("Avunandi, kavalandi.")
+    assert s.call_tool("update_cart", {"sku_id": sku, "qty": 6, "action": "add"})["ok"]
+    s.note_user_turn("Ayyo badhi, badhi cheseyandi.")
+    assert s.call_tool("update_cart", {"sku_id": sku, "qty": 10, "action": "update"})["ok"]
+
+
+def test_blocked_quantity_says_back_the_number_and_added_claim_is_caught(store):
+    s = session(store)
+    sku = in_stock_sku(store, "R002", 12)["SKU_ID"]
+    s.note_user_turn("Endukandi enni sarlu adugutunnaru?")
+    r = s.call_tool("update_cart", {"sku_id": sku, "qty": 10, "action": "add"})
+    assert r["error"] == "quantity_not_stated" and "correct?" in r["message"] and "NOT ADDED" in r["message"]
+    fix = s.check_agent_claims("Parachute dasapeeculu add chesanu andi.")
+    assert fix and "not added" in fix.lower()
+    assert s.check_agent_claims("Padi peeculu, correct ena andi?") is None     # asking back is fine
+    s.note_agent_text("Padi peeculu, correct ena andi?")
+    s.note_user_turn("Avunandi")
+    assert s.call_tool("update_cart", {"sku_id": sku, "qty": 10, "action": "add"})["ok"]
+    assert s.check_agent_claims("Padi peeculu add chesanu.") is None           # true now
+
+
+def test_yes_with_nothing_else_still_confirms(store):
+    s, sku = _placed(store)
+    s.note_user_turn("Sare andi, inkemi ledu, confirm cheyandi")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]

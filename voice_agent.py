@@ -444,14 +444,15 @@ def hangup_delay(session: CallSession, said: str) -> float | None:
     return HANGUP_AFTER_S
 
 
-WAIT_NOTE = ("[System check: you have asked the retailer and they have not answered yet. Say nothing more now and "
-             "never answer for them. Wait silently for the retailer to speak.]")
-
-
-def talking_alone(unanswered_questions: int) -> bool:
-    """Priya ended two turns in a row on a question with no retailer speech in between: she is about to answer
-    herself (seen live: she voiced the retailer's 'yes, confirm it')."""
-    return unanswered_questions >= 2
+def one_reply(parts: list[str]) -> tuple[str, list[str]]:
+    """ONE reply per retailer utterance. Every tool result makes the model speak again, so after one sentence from
+    the retailer Priya used to talk two or three times in a row, repeating her question and once even saying the
+    retailer's 'yes' herself (CALL-1C55F6B1, CALL-45C9AAB8). Once she has asked a question, the rest is held back
+    until the retailer answers. Returns (what the retailer hears, what was held back)."""
+    heard, held = [], []
+    for p in parts:
+        (held if heard and ends_with_question(heard[-1]) else heard).append(p)
+    return " ".join(heard).strip(), held
 
 
 def should_arm_hangup(session: CallSession, said: str) -> bool:
@@ -470,6 +471,8 @@ def console_events(kind: str, data: dict) -> None:
         print(f"Agent:    {data['text']}")
     elif kind == "correction":
         print(f"    [93m[guard] false claim caught, agent told to correct: {data['note'][:90]}...[0m")
+    elif kind == "held_back":
+        print(f"    \033[90m[held back, not spoken] {data['text'][:120]}\033[0m")
     elif kind == "language":
         print(f"    \033[90m[language] retailer switched to {data['lang']}\033[0m")
 
@@ -548,7 +551,11 @@ class TextAgent:
                 self.on_event("tool", {"name": fc.name, "args": args, "result": result})
                 parts.append(t.Part.from_function_response(name=fc.name, response=result))
             self.history.append(t.Content(role="user", parts=parts))
-        return " ".join(spoken).strip()
+        reply, held = one_reply(spoken)
+        if held:
+            self.session.held_back.append({"turn": self.session.user_turns, "text": " ".join(held)})
+            self.on_event("held_back", {"text": " ".join(held)})
+        return reply
 
 
 def run_text(rid: str, model: str) -> None:
@@ -630,7 +637,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 counted = False  # one retailer turn per utterance
                 lang_noted = False  # at most one language note per retailer turn
                 human_noted = confirm_noted = False
-                unanswered = 0  # Priya's turns ending on a question since the retailer last spoke
+                waiting = False  # Priya asked a question and the retailer has not spoken since: she stays quiet
+                turn_held = None  # whether the model turn in progress is held back (decided when it starts)
                 while True:
                     async for msg in live.receive():
                         sc = msg.server_content
@@ -641,7 +649,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             if sc.input_transcription and sc.input_transcription.text:
                                 user_buf.append(sc.input_transcription.text)
                                 hangup_at[0] = None
-                                unanswered = 0
+                                waiting = False
                                 if not counted:
                                     session.note_user_turn()
                                     counted = True
@@ -664,15 +672,30 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                     await live.send_client_content(
                                         turns=types.Content(role="user", parts=[types.Part(text=cn)]),
                                         turn_complete=False)
+                            if (sc.output_transcription and sc.output_transcription.text) or sc.model_turn:
+                                if turn_held is None:
+                                    turn_held = waiting
                             if sc.output_transcription and sc.output_transcription.text:
                                 agent_buf.append(sc.output_transcription.text)
-                            if sc.model_turn:
+                            if sc.model_turn and not turn_held:  # a held-back turn is never played
                                 for p in sc.model_turn.parts or []:
                                     if p.inline_data and p.inline_data.data:
                                         playback.put_nowait(p.inline_data.data)
                             if sc.turn_complete:
+                                held, turn_held = bool(turn_held), None
                                 if user_buf:
                                     on_event("user_transcript", {"text": "".join(user_buf).strip()})
+                                if held:  # extra reply after her question: not heard, so not checked or counted
+                                    if agent_buf:
+                                        session.held_back.append({"turn": session.user_turns,
+                                                                  "text": "".join(agent_buf).strip()})
+                                        on_event("held_back", {"text": "".join(agent_buf).strip()})
+                                    user_buf, agent_buf = [], []
+                                    counted = False
+                                    if session.ended:
+                                        done.set()
+                                        return
+                                    continue
                                 if agent_buf:
                                     on_event("agent_transcript", {"text": "".join(agent_buf).strip()})
                                     session.note_agent_text("".join(agent_buf))
@@ -689,12 +712,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                         turns=types.Content(role="user", parts=[types.Part(text=fix)]),
                                         turn_complete=True)
                                     continue
-                                unanswered = unanswered + 1 if ends_with_question(said) else unanswered
-                                if talking_alone(unanswered):
-                                    on_event("correction", {"note": WAIT_NOTE})
-                                    await live.send_client_content(
-                                        turns=types.Content(role="user", parts=[types.Part(text=WAIT_NOTE)]),
-                                        turn_complete=False)
+                                waiting = ends_with_question(said)
                                 if (ln := hindi_leak_note(session, said)):
                                     on_event("correction", {"note": ln})
                                     await live.send_client_content(
