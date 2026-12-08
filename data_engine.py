@@ -438,6 +438,9 @@ class CallSession:
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
     language_switches: list = field(default_factory=list)
     claim_corrections: list = field(default_factory=list)  # times the agent claimed something the tools say is false
+    unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
+    unclear_qty_blocks: int = 0      # total such blocks in the call
+    auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
     _logged: bool = False
@@ -698,6 +701,10 @@ class CallSession:
             return {"ok": False, "error": "bad_quantity", "message": "Quantity must be a whole number of units above zero."}
         n = int(n)
 
+        # ---- quantity must come from the retailer (CS11 / CS18) ----
+        if (blocked := self._quantity_gate(qty, n, p)):
+            return blocked
+
         if action == "add" and sku_id in self.cart:
             return {"ok": False, "error": "already_in_cart", "current_qty": self.cart[sku_id],
                     "message": "This SKU is already in the cart. If the retailer is changing the quantity, call "
@@ -719,6 +726,7 @@ class CallSession:
                                f"{n - stock} as a follow-up via schedule_callback) or choose an alternative (CS13)."}
 
         self.cart[sku_id] = n
+        self.unclear_qty_streak = 0
         self.cart_version += 1
         res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines()}
         # Cross-sell is revealed only once the core order has started, and only once.
@@ -934,6 +942,74 @@ class CallSession:
         self.ended = True
         self.outcome = outcome
 
+    # ── quantity evidence (runtime guard, not an LLM tool) ─────────────────────
+    def _retailer_turn_texts(self) -> tuple[int, str, str]:
+        """(current turn number, current retailer text, previous retailer text)."""
+        if not self.user_texts:
+            return 0, "", ""
+        cur_n, cur = self.user_texts[-1]
+        prev = self.user_texts[-2][1] if len(self.user_texts) > 1 else ""
+        return cur_n, cur or "", prev or ""
+
+    def _quantity_gate(self, qty_raw, n_units: int, product: dict) -> dict | None:
+        """Block update_cart unless the retailer said this quantity (or clearly said yes to Priya proposing it).
+        Skipped when the runtime records no retailer turns (unit tests that drive tools directly)."""
+        cur_n, cur, prev = self._retailer_turn_texts()
+        if not cur_n:
+            return None
+        try:
+            wanted = {float(qty_raw), float(n_units)}
+        except (TypeError, ValueError):
+            wanted = {float(n_units)}
+        unit_word = product.get("Selling_Unit") or "piece"
+        amb = ambiguous_quantity(cur)
+        if amb:
+            return self._unclear_qty_block("ambiguous_quantity", f"The retailer gave two different numbers ({amb}). "
+                                           "Do not pick one and do not add anything.")
+        if wanted & spoken_numbers(cur):
+            return None
+        if vague_quantity(cur):
+            return self._unclear_qty_block("vague_quantity", f"The retailer gave a vague quantity (\"{cur.strip()[:60]}\"). "
+                                           f"Ask for the exact number of {unit_word}s. Do not guess, and do not use "
+                                           "last time's or a suggested quantity.")
+        proposed = " ".join(t for n, t in self.agent_texts if n == cur_n - 1)
+        if clear_yes(cur) and wanted & spoken_numbers(proposed):
+            return None  # Priya said this exact number and the retailer clearly said yes
+        if prev and not ambiguous_quantity(prev) and not vague_quantity(prev) and wanted & spoken_numbers(prev):
+            return None  # number given in the previous turn (e.g. before a pack-size question)
+        return {"ok": False, "error": "quantity_not_stated",
+                "message": f"The retailer has not said how many. Ask for the exact number of {unit_word}s. Never use "
+                           "last time's quantity or your own suggestion unless they clearly say yes to that exact "
+                           "number."}
+
+    def _unclear_qty_block(self, error: str, why: str) -> dict:
+        self.unclear_qty_streak += 1
+        self.unclear_qty_blocks += 1
+        if self.unclear_qty_streak >= 2 or error == "ambiguous_quantity":
+            todo = ("Call log_escalation_or_insight(UNCLEAR_INPUT) now. Apologise, ask once for the exact number, and "
+                    "if it is still unclear (or the line is bad) offer a callback from a sales representative "
+                    "(schedule_callback).") if self.unclear_qty_streak < 2 else (
+                    "Second unclear quantity in a row: add nothing. Call log_escalation_or_insight(UNCLEAR_INPUT), "
+                    "apologise and offer a callback from a sales representative (schedule_callback).")
+        else:
+            todo = "Ask for the exact number."
+        return {"ok": False, "error": error, "unclear_in_a_row": self.unclear_qty_streak, "message": why + " " + todo}
+
+    def _logged_ok(self, typ: str) -> bool:
+        return any(e["tool"] == "log_escalation_or_insight" and e["result"].get("ok")
+                   and e["result"].get("type") == typ for e in self.events)
+
+    def _auto_escalate(self, typ: str, details: str) -> None:
+        rec = {"id": "ESC-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id, "retailer_id": self.retailer_id,
+               "type": typ, "details": details, "auto_logged": True, "needs_human_follow_up": True,
+               "at": datetime.now().isoformat(timespec="seconds")}
+        self.store.append_jsonl("escalations", rec)
+        self.auto_escalations.append(rec)
+
+    def human_requested(self) -> str:
+        """Retailer words asking for a person / sales rep in this call ('' if none)."""
+        return " | ".join(t for _, t in self.user_texts if t and asks_for_human(t))
+
     def close(self, outcome: str | None = None) -> dict:
         """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
         if self._logged:
@@ -949,6 +1025,11 @@ class CallSession:
                                                           "call_id": self.call_id, "retailer_id": self.retailer_id,
                                                           "retailer_words": words,
                                                           "at": datetime.now().isoformat(timespec="seconds")})
+        if (asked := self.human_requested()) and not self._logged_ok("HUMAN_ESCALATION"):
+            self._auto_escalate("HUMAN_ESCALATION", f"Retailer asked for a person; the agent did not log it: {asked[:200]}")
+        if self.unclear_qty_blocks and not self._logged_ok("UNCLEAR_INPUT"):
+            self._auto_escalate("UNCLEAR_INPUT", f"{self.unclear_qty_blocks} unclear quantity answer(s) blocked; the "
+                                                 "agent did not log UNCLEAR_INPUT")
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True
@@ -957,7 +1038,7 @@ class CallSession:
                "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
-               "claim_corrections": self.claim_corrections}
+               "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
@@ -970,6 +1051,119 @@ class CallSession:
 TOOL_NAMES = ["verify_retailer_identity", "search_sku_and_stock", "update_cart", "get_cart_summary",
               "confirm_and_submit_order", "schedule_callback", "set_do_not_call", "log_escalation_or_insight",
               "cancel_order"]
+
+# ── Quantity words (CS11 / CS18) ─────────────────────────────────────────────
+_NUM_WORDS = {
+    # Hinglish / Hindi (romanised)
+    "ek": 1, "do": 2, "teen": 3, "tin": 3, "char": 4, "chaar": 4, "paanch": 5, "panch": 5, "chhe": 6, "che": 6,
+    "chah": 6, "saat": 7, "sat": 7, "aath": 8, "nau": 9, "das": 10, "gyarah": 11, "barah": 12, "baarah": 12,
+    "baara": 12, "terah": 13, "chaudah": 14, "pandrah": 15, "solah": 16, "satrah": 17, "atharah": 18, "unnis": 19,
+    "bees": 20, "pachees": 25, "pachchees": 25, "tees": 30, "chalis": 40, "pachas": 50, "sau": 100,
+    "darjan": 12, "darzan": 12, "dozen": 12,
+    # English
+    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+    "eleven": 11, "twelve": 12, "fifteen": 15, "eighteen": 18, "twenty": 20, "thirty": 30, "fifty": 50,
+    "hundred": 100,
+    # Telugu / Tamil / Kannada (romanised)
+    "okati": 1, "rendu": 2, "moodu": 3, "mudu": 3, "naalugu": 4, "nalugu": 4, "aidu": 5, "ayidu": 5, "aaru": 6,
+    "edu": 7, "enimidi": 8, "tommidi": 9, "padi": 10, "pannendu": 12, "iravai": 20,
+    "onnu": 1, "moonu": 3, "naalu": 4, "anju": 5, "ezhu": 7, "ettu": 8, "pathu": 10,
+    "ondu": 1, "eradu": 2, "mooru": 3, "naalku": 4, "elu": 7, "entu": 8, "hattu": 10,
+    # Devanagari
+    "एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पांच": 5, "पाँच": 5, "छह": 6, "छः": 6, "सात": 7, "आठ": 8, "नौ": 9,
+    "दस": 10, "बारह": 12, "पंद्रह": 15, "बीस": 20, "पच्चीस": 25, "दर्जन": 12,
+    # Telugu
+    "ఒకటి": 1, "రెండు": 2, "మూడు": 3, "నాలుగు": 4, "ఐదు": 5, "ఆరు": 6, "ఏడు": 7, "ఎనిమిది": 8, "తొమ్మిది": 9,
+    "పది": 10, "పన్నెండు": 12, "ఇరవై": 20, "డజను": 12,
+    # Tamil
+    "ஒன்று": 1, "இரண்டு": 2, "மூன்று": 3, "நான்கு": 4, "ஐந்து": 5, "ஆறு": 6, "ஏழு": 7, "எட்டு": 8, "பத்து": 10,
+    # Kannada
+    "ಒಂದು": 1, "ಎರಡು": 2, "ಮೂರು": 3, "ನಾಲ್ಕು": 4, "ಐದು": 5, "ಆರು": 6, "ಏಳು": 7, "ಎಂಟು": 8, "ಹತ್ತು": 10,
+    # Bengali / Assamese
+    "এক": 1, "দুই": 2, "তিন": 3, "চাৰি": 4, "চার": 4, "পাঁচ": 5, "ছয়": 6, "দহ": 10, "দশ": 10,
+}
+# Romanised words that are also everyday verbs/words ("bhej do" = send!). They count as numbers only next to a unit
+# word, after "sirf/bas/only", or in an "x ya y" pair.
+_AMBIGUOUS_NUM = {"do", "ek", "che", "sat", "tin", "edu", "padi", "elu"}
+_QTY_UNITS = {"piece", "pieces", "pc", "pcs", "peice", "packet", "packets", "pack", "packs", "peti", "box", "boxes",
+              "dabba", "dabbe", "bottle", "bottles", "carton", "cartons", "case", "cases", "darjan", "dozen", "kilo",
+              "kg", "litre", "liter", "litres", "unit", "units", "sachet", "sachets", "jar", "jars", "tube", "tubes",
+              "nag", "pisulu", "packetlu", "पीस", "पैकेट", "डिब्बा", "పీసులు", "పీస్", "ప్యాకెట్లు", "ప్యాకెట్"}
+_QTY_LEAD = {"sirf", "bas", "only", "just", "kewal"}
+_OR_WORDS = {"ya", "or", "athva", "athwa", "ki", "leda", "या", "अथवा", "లేదా", "அல்லது", "ಅಥವಾ", "নে"}
+_VAGUE = {"thoda", "thodi", "thode", "zyada", "jyada", "jada", "kam", "kuch", "few", "some", "more", "less",
+          "around", "about", "approx", "approximately", "lagbhag", "roughly", "utna", "itna", "jitna", "same",
+          "kaafi", "bahut", "konchem", "ekkuva", "takkuva", "thodasa",
+          "थोड़ा", "थोड़ी", "ज़्यादा", "ज्यादा", "कम", "कुछ", "लगभग", "జాస్తి", "కొంచెం", "ఎక్కువ", "తక్కువ"}
+_YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "ok", "okay", "yes", "yeah",
+        "bilkul", "done", "pakka", "avunu", "sare", "sari", "houdu", "aama", "seri", "हाँ", "हां", "ठीक", "जी",
+        "అవును", "సరే", "ಹೌದು", "ಸರಿ", "சரி", "ஆமா", "হয়"}
+_NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই"}
+
+
+def _qty_tokens(text: str) -> list[str]:
+    import re
+    # \w alone splits Indic words at vowel signs, so the Indic blocks are listed explicitly (dandas excluded).
+    return re.findall(r"[\wऀ-ॣ०-෿]+", (text or "").lower())
+
+
+def _token_number(tok: str) -> int | None:
+    if tok.isdigit():
+        return int(tok)  # also Devanagari/Telugu/... digits
+    if tok in _NUM_WORDS:
+        return _NUM_WORDS[tok]
+    return next((v for w, v in _NUM_WORDS.items() if len(w) >= 3 and not w.isascii() and tok.startswith(w)), None)
+
+
+def spoken_numbers(text: str) -> set:
+    """Numbers the speaker actually said (digits or number words, any of our languages)."""
+    toks = _qty_tokens(text)
+    out = set()
+    for i, t in enumerate(toks):
+        v = _token_number(t)
+        if v is None:
+            continue
+        if t in _AMBIGUOUS_NUM:
+            nxt = toks[i + 1] if i + 1 < len(toks) else ""
+            prv = toks[i - 1] if i else ""
+            if not (nxt in _QTY_UNITS or prv in _QTY_LEAD or nxt in _OR_WORDS or prv in _OR_WORDS):
+                continue
+        out.add(float(v))
+    return out
+
+
+def ambiguous_quantity(text: str) -> str:
+    """'ek ya do' / '5 or 6' -> 'ek ya do' (two different numbers joined by 'or'); '' otherwise."""
+    toks = _qty_tokens(text)
+    nums = [(i, _token_number(t)) for i, t in enumerate(toks)]
+    for i, t in enumerate(toks):
+        if t in _OR_WORDS and 0 < i < len(toks) - 1:
+            left = next((v for j, v in reversed(nums[max(0, i - 2):i]) if v is not None), None)
+            right = next((v for j, v in nums[i + 1:i + 3] if v is not None), None)
+            if left is not None and right is not None and left != right:
+                return f"{left} {t} {right}"
+    return ""
+
+
+def vague_quantity(text: str) -> bool:
+    return any(t in _VAGUE for t in _qty_tokens(text))
+
+
+def clear_yes(text: str) -> bool:
+    toks = _qty_tokens(text)
+    return any(t in _YES for t in toks) and not any(t in _NO for t in toks) and not vague_quantity(text)
+
+
+_HUMAN_PHRASES = ("sales wale", "sales wala", "sales waale", "salesman", "sales man", "sales rep", "sales person",
+                  "salesperson", "representative", "human", "real person", "insaan se", "aadmi se", "manager se",
+                  "supervisor", "kisi aur se baat", "kisi se baat", "officer se", "asli aadmi", "agent se baat",
+                  "सेल्स वाले", "इंसान से", "आदमी से", "మనిషితో", "సేల్స్", "మేనేజర్")
+
+
+def asks_for_human(text: str) -> bool:
+    low = (text or "").lower()
+    return any(p in low for p in _HUMAN_PHRASES)
+
 
 CANCELLED_OUTCOMES = {"ORDER_CANCELLED", "CANCELLED_BEFORE_CONFIRM"}
 

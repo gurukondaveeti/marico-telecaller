@@ -13,7 +13,7 @@ import json
 from google.genai import types
 
 from data_engine import CallSession, DataStore
-from voice_agent import MAX_CLAIM_CORRECTIONS, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
+from voice_agent import MAX_CLAIM_CORRECTIONS, human_note, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
 
 SCENARIOS = {
     "order": [
@@ -68,6 +68,8 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                     if (lang := observe_language(session, turn)):
                         console_events("language", {"lang": lang})
                         model_text = language_note(lang) + " " + turn
+                    if (hn := human_note(session, turn)):
+                        model_text = hn + " " + model_text
                 await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=model_text)]),
                                                turn_complete=True)
                 buf, audio = [], [0]

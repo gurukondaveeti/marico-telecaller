@@ -338,3 +338,124 @@ def test_language_switch_tracked_and_transcript_saved(store, tmp_path):
     assert rec["language"] == "Telugu" and rec["language_switches"][0]["to"] == "Telugu"
     t = json.loads((tmp_path / "transcripts" / (s.call_id + ".json")).read_text(encoding="utf-8"))
     assert [x["speaker"] for x in t["turns"]] == ["retailer", "agent"]
+
+
+# ── Quantity evidence guard (CS10 / CS11 / CS18) ─────────────────────────────
+from data_engine import ambiguous_quantity, asks_for_human, clear_yes, spoken_numbers, vague_quantity
+
+
+def said(s, retailer, agent_before=None):
+    if agent_before:
+        s.note_agent_text(agent_before)
+    s.note_user_turn(retailer)
+
+
+def add(s, sku, qty, action="add"):
+    return s.call_tool("update_cart", {"sku_id": sku, "qty": qty, "action": action})
+
+
+def test_number_words_in_many_languages():
+    assert spoken_numbers("Set Wet deo 4 piece de do") == {4.0}
+    assert spoken_numbers("मुझे चार पीस चाहिए।") == {4.0}
+    assert spoken_numbers("సెట్ వెట్ డియో నాలుగు పీసులు కావాలి.") == {4.0}
+    assert 12.0 in spoken_numbers("ek darjan bhejo")  # dozen = 12
+    assert spoken_numbers("one dozen") == {1.0, 12.0}
+
+
+def test_bhej_do_is_not_the_number_two():
+    assert spoken_numbers("bhej do bhai") == set()
+    assert spoken_numbers("do piece bhejo") == {2.0}
+
+
+def test_quantity_helpers():
+    assert vague_quantity("thoda zyada bhej dena") and vague_quantity("pehle jitna hi")
+    assert ambiguous_quantity("ek ya do packet") and ambiguous_quantity("5 or 6")
+    assert not ambiguous_quantity("6 packet")
+    assert clear_yes("Haan theek hai") and clear_yes("సరే, కన్ఫర్మ్ చేయండి.")
+    assert not clear_yes("nahi, haan nahi") and not clear_yes("haan thoda zyada")
+    assert asks_for_human("mujhe sales wale se baat karni hai") and not asks_for_human("Parachute chahiye")
+
+
+def test_add_blocked_without_a_stated_number(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "Parachute bhej do")
+    r = add(s, sku, 6)
+    assert r["error"] == "quantity_not_stated" and not s.cart
+
+
+def test_add_allowed_when_retailer_said_it(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "Parachute 3 piece bhej do")
+    assert add(s, sku, 3)["ok"]
+
+
+def test_number_from_previous_turn_counts(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "Parachute 3 chahiye")
+    said(s, "100 ml wala", agent_before="Kaunsa size?")
+    assert add(s, sku, 3)["ok"]
+
+
+def test_vague_quantity_blocked_then_second_unclear_asks_for_callback(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "pichli baar se thoda zyada bhej dena")
+    r1 = add(s, sku, 12)
+    assert r1["error"] == "vague_quantity" and "exact number" in r1["message"]
+    said(s, "same as last time hi kar do", agent_before="Kitne piece?")
+    r2 = add(s, sku, 10)
+    assert r2["unclear_in_a_row"] == 2 and "UNCLEAR_INPUT" in r2["message"] and "callback" in r2["message"]
+    assert not s.cart
+
+
+def test_x_or_y_numbers_never_added(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "ek ya do packet de dena")
+    for q in (1, 2):
+        r = add(s, sku, q)
+        assert r["error"] == "ambiguous_quantity" and "UNCLEAR_INPUT" in r["message"]
+    assert not s.cart
+
+
+def test_clear_yes_to_exact_proposed_number(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "pichli baar jitna", agent_before=None)
+    said(s, "haan theek hai", agent_before="Pichli baar aapne 6 piece liye the. 6 piece kar doon?")
+    assert add(s, sku, 6)["ok"]
+
+
+def test_yes_does_not_cover_a_different_number(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "haan theek hai", agent_before="6 piece kar doon?")
+    assert add(s, sku, 8)["error"] == "quantity_not_stated"
+
+
+def test_stated_number_resets_unclear_streak(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "thoda zyada")
+    add(s, sku, 5)
+    said(s, "5 piece", agent_before="Kitne piece?")
+    assert add(s, sku, 5)["ok"] and s.unclear_qty_streak == 0
+
+
+def test_close_auto_logs_unlogged_human_request(store, tmp_path):
+    s = session(store)
+    said(s, "Mujhe sales wale se baat karni hai")
+    rec = s.close()
+    esc = [json.loads(l) for l in (tmp_path / "escalations.jsonl").read_text(encoding="utf-8").splitlines()]
+    auto = [e for e in esc if e["type"] == "HUMAN_ESCALATION"]
+    assert auto and auto[0]["auto_logged"] and auto[0]["needs_human_follow_up"]
+    assert rec["auto_escalations"][0]["type"] == "HUMAN_ESCALATION"
+
+
+def test_close_does_not_duplicate_logged_human_request(store):
+    s = session(store)
+    said(s, "sales rep se baat karao")
+    assert s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION", "details": "asked for rep"})["ok"]
+    assert s.close()["auto_escalations"] == []
+
+
+def test_close_auto_logs_unclear_input(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "ek ya do")
+    add(s, sku, 1)
+    assert [e["type"] for e in s.close()["auto_escalations"]] == ["UNCLEAR_INPUT"]

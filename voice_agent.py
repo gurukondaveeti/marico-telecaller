@@ -25,7 +25,7 @@ import sys
 from datetime import datetime
 from typing import Callable
 
-from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, detect_script_language
+from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, asks_for_human, detect_script_language
 
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
@@ -96,7 +96,10 @@ HARD RULES
 - Out of stock or not enough stock -> say so honestly, give the available quantity from the tool, offer the
   alternative once, no pressure. If they want the remainder later, schedule_callback for a follow-up.
 - Complaint about a past order -> acknowledge, apologise, log COMPLAINT. Do not argue or ignore it.
-- Wants a human -> log HUMAN_ESCALATION and offer a callback. Never obstruct.
+- Wants a human / sales representative -> call log_escalation_or_insight(HUMAN_ESCALATION) the moment they ask,
+  before anything else, then offer a callback. Never obstruct, and never promise when the representative will come.
+- Never add an item unless the retailer said the number. "Same as last time", "ek ya do" or a number you suggested
+  only count if they clearly say yes to that exact number. Two unclear answers -> log UNCLEAR_INPUT, offer a callback.
 - If you still cannot understand a product or quantity after asking, log UNCLEAR_INPUT. If the tool says it is the
   second time, apologise and offer a callback from a sales representative.
 - "Don't call me again" -> set_do_not_call, apologise briefly, end.
@@ -308,6 +311,14 @@ def language_note(lang: str) -> str:
     return f"[Note: the retailer is now speaking {lang}. Reply only in {lang} from now on, until they switch again.]"
 
 
+def human_note(session: CallSession, text: str) -> str | None:
+    """Runtime note when the retailer asks for a person and HUMAN_ESCALATION is not logged yet."""
+    if not asks_for_human(text) or session._logged_ok("HUMAN_ESCALATION"):
+        return None
+    return ("[Note: the retailer is asking for a person / sales representative. Call "
+            "log_escalation_or_insight with type HUMAN_ESCALATION now, then offer a callback. Do not promise a time.]")
+
+
 def console_events(kind: str, data: dict) -> None:
     if kind == "tool":
         res = data["result"]
@@ -355,6 +366,8 @@ class TextAgent:
             if (lang := observe_language(self.session, retailer_text)):
                 self.on_event("language", {"lang": lang})
                 model_text = language_note(lang) + " " + retailer_text
+            if (hn := human_note(self.session, retailer_text)):
+                model_text = hn + " " + model_text
         reply = self._run(model_text)
         fix = self.session.check_agent_claims(reply) if reply else None
         if fix and len(self.session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
@@ -464,6 +477,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 user_buf, agent_buf = [], []
                 counted = False  # one retailer turn per utterance
                 lang_noted = False  # at most one language note per retailer turn
+                human_noted = False
                 while True:
                     async for msg in live.receive():
                         sc = msg.server_content
@@ -486,6 +500,11 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                         await live.send_client_content(
                                             turns=types.Content(role="user", parts=[types.Part(text=language_note(lang))]),
                                             turn_complete=False)
+                                if not human_noted and (hn := human_note(session, heard)):
+                                    human_noted = True
+                                    await live.send_client_content(
+                                        turns=types.Content(role="user", parts=[types.Part(text=hn)]),
+                                        turn_complete=False)
                             if sc.output_transcription and sc.output_transcription.text:
                                 agent_buf.append(sc.output_transcription.text)
                             if sc.model_turn:
@@ -501,7 +520,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                 said = "".join(agent_buf)
                                 user_buf, agent_buf = [], []
                                 counted = False
-                                lang_noted = False
+                                lang_noted = human_noted = False
                                 # Guard: she must never tell the retailer something the tools say is false.
                                 fix = session.check_agent_claims(said) if said else None
                                 if fix and len(session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:

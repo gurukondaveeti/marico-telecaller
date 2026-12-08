@@ -184,3 +184,18 @@ def test_asr_language_hints_configurable(monkeypatch):
 def test_prompt_tier2_note_allows_switch(tmp_path):
     p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R080"))
     assert "switch to it at once" in p and "</tr>" in p
+
+
+def test_prompt_says_log_human_escalation_at_once(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
+    assert "HUMAN_ESCALATION) the moment they ask" in p and "never promise when" in p
+
+
+def test_human_request_note_until_logged(tmp_path):
+    from voice_agent import human_note
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    assert human_note(s, "Parachute 3 piece") is None
+    assert "HUMAN_ESCALATION" in human_note(s, "sales wale se baat karao")
+    s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION", "details": "asked"})
+    assert human_note(s, "sales wale se baat karao") is None
