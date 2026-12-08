@@ -416,6 +416,17 @@ def test_x_or_y_numbers_never_added(store):
     assert not s.cart
 
 
+def test_garbled_turn_numbers_not_used_and_second_asks_for_callback(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "Haan wo... safo... [inaudible] ... do... nahi... teen... wala bhej do.")
+    assert add(s, sku, 3)["error"] == "unclear_speech"
+    said(s, "awaaz kat rahi hai... paanch bhej do", agent_before="Kitne packet?")
+    r = add(s, sku, 5)
+    assert r["unclear_in_a_row"] == 2 and "callback" in r["message"] and not s.cart
+    said(s, "5 packet", agent_before="Maaf kijiye, kitne packet?")
+    assert add(s, sku, 5)["ok"]  # a clear repeat is fine
+
+
 def test_clear_yes_to_exact_proposed_number(store):
     s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
     said(s, "pichli baar jitna", agent_before=None)

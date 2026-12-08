@@ -966,6 +966,9 @@ class CallSession:
         if amb:
             return self._unclear_qty_block("ambiguous_quantity", f"The retailer gave two different numbers ({amb}). "
                                            "Do not pick one and do not add anything.")
+        if garbled_speech(cur):
+            return self._unclear_qty_block("unclear_speech", "Part of what the retailer said was not heard, so the "
+                                           "number may be wrong. Do not add anything from this turn.")
         if wanted & spoken_numbers(cur):
             return None
         if vague_quantity(cur):
@@ -975,7 +978,8 @@ class CallSession:
         proposed = " ".join(t for n, t in self.agent_texts if n == cur_n - 1)
         if clear_yes(cur) and wanted & spoken_numbers(proposed):
             return None  # Priya said this exact number and the retailer clearly said yes
-        if prev and not ambiguous_quantity(prev) and not vague_quantity(prev) and wanted & spoken_numbers(prev):
+        if prev and not ambiguous_quantity(prev) and not vague_quantity(prev) and not garbled_speech(prev) \
+                and wanted & spoken_numbers(prev):
             return None  # number given in the previous turn (e.g. before a pack-size question)
         return {"ok": False, "error": "quantity_not_stated",
                 "message": f"The retailer has not said how many. Ask for the exact number of {unit_word}s. Never use "
@@ -1151,6 +1155,19 @@ def vague_quantity(text: str) -> bool:
     import re
     text = re.sub(r"\b(jitna|jitne|jitni|jo)\s+(bhi\s+)?(hai|hain|available)\b", " ", (text or "").lower())
     return any(t in _VAGUE for t in _qty_tokens(text))
+
+
+_GARBLED_PHRASES = ("awaaz kat", "awaz kat", "aawaz kat", "sunai nahi", "network nahi", "line kharab", "can't hear",
+                    "cannot hear", "breaking up", "आवाज़ कट", "आवाज कट", "సరిగా వినిపించ")
+
+
+def garbled_speech(text: str) -> bool:
+    """Transcript marks part of the turn as not heard ([inaudible], <noise>, (static)) or the retailer says the
+    line is breaking. A number heard in such a turn may be wrong, so it is not used for the cart (CS18)."""
+    import re
+    low = (text or "").lower()
+    return bool(re.search(r"[\[<(]\s*(inaudible|unclear|static|noise|crosstalk|garbled|unintelligible)", low)) or \
+        any(p in low for p in _GARBLED_PHRASES)
 
 
 def clear_yes(text: str) -> bool:
