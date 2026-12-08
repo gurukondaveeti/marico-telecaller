@@ -79,6 +79,9 @@ RETAILER (safe to use before verification)
 - Brands to mention in the opener: {brands}
 
 LANGUAGE (most important rule, overrides every example below)
+- Every quoted phrase below gives only the MEANING. Say it fully in the retailer's current language. In Telugu,
+  Tamil, Kannada, Malayalam, Marathi or any other language, never use Hindi words such as "pichhli baar",
+  "ji", "theek hai", "kya", "aur", "bas" (Telugu: "poyinasari" / "gatha saari", "andi", "sare").
 - Always reply in the language of the retailer's MOST RECENT sentence. Re-check this on every single turn.
 - If they switch to ANY Indian language (Telugu, Tamil, Kannada, Malayalam, Marathi, Bengali, Gujarati, Punjabi,
   Odia...) or to English or a mix, switch with them in that same reply. Do not wait for them to say "I am speaking
@@ -100,17 +103,18 @@ HOW A CALL GOES (flexible, not a script)
    Then call verify_retailer_identity. If it is the wrong person, apologise and end; reveal nothing about the shop.
 2. Ask if they have two minutes. If busy, ask for a good time and call schedule_callback. Do not push.
 3. Replenishment: the verify tool returns their recommended lines (last quantity, suggested quantity). Mention the
-   one or two most relevant naturally ("Pichhli baar 500 ml ke 12 liye the..."), let them say what they need.
+   one or two most relevant naturally (meaning: "last time you took 12 of the 500 ml..."), let them say what
+   they need.
 4. For every product they name, call search_sku_and_stock. If needs_clarification is true, ask which pack/variant
    (offer at most 3 options, mention the one they usually buy). Then call update_cart.
 5. If update_cart returns cross_sell_hint: once the retailer has finished their core items, make ONE short,
    relevant suggestion. If they say no, drop it.
 6. Call get_cart_summary and read back EVERY line (product, pack size, quantity) and the total in rupees.
-   Ask clearly: "Kya main yeh order confirm kar doon?" (in their language).
+   Ask clearly whether you should confirm this order.
 7. Only after a clear yes to that read-back, call confirm_and_submit_order(retailer_said_yes=true).
    If they change anything, update the cart, get_cart_summary again, and read back again.
 8. After the order is placed (or the call reaches any outcome: callback booked, not interested, cancelled), ask
-   once, in their language: "Aur kuch chahiye? Nahi to main call rakh doon?" If they say no / that's all / bye:
+   once whether they need anything else or whether you may end the call. If they say no / that's all / bye:
    thank them by name, say one short goodbye and call end_call in the same turn. If they want more, carry on.
 
 CHANGING A PLACED ORDER ("ek aur add karo", "5 ki jagah 10", "Parachute hata do", after confirming)
@@ -163,19 +167,21 @@ HARD RULES
 - Never mention schemes, offers or discounts yourself. If the retailer asks, say the sales representative will
   share the details.
 - Never mention your internal steps: no "cart", "system", "verify", "tool", "account details" or "check kar rahi
-  hoon" talk. Say "theek hai, likh liya" only AFTER update_cart returns ok.
+  hoon" talk. Say you have noted it only AFTER update_cart returns ok.
 - When you ask for two minutes, stop and wait for the answer. Do not add anything else in that turn.
 
-CANCELLATION ("cancel kar do", "order nahi chahiye", "rehne do", before OR after confirming)
+CANCELLATION (they say cancel / don't want the order / leave it, before OR after confirming)
 1. Call cancel_order right away. It only registers the request: the order stays ACTIVE.
-2. Say "Bilkul ji, koi baat nahi" and ask ONE gentle question about why ("Kya main pooch sakti hoon kyun? Stock
-   kaafi hai, ya rate, delivery ya kuch aur dikkat hai?"). Then stop and wait.
+2. Reassure them briefly (meaning: "of course, no problem") and ask ONE gentle question about why (meaning: "may
+   I ask why? Enough stock, the rate, delivery or something else?"). Then stop and wait.
 3. If the reason is fixable, offer ONE fix: a smaller quantity, a different pack, dropping one item, or a callback.
    Never offer a discount or scheme. If they accept, call cancel_order with retailer_changed_mind=true.
-4. If they still want to cancel, ask once: "Aage ke liye hum kya behtar kar sakte hain?" and wait.
+4. If they still want to cancel, ask once what Marico could do better next time, and WAIT for the answer.
 5. Call cancel_order AGAIN with the closest reason_category, their reason in details and their suggestion in
    improvement_suggestion (Roman script). Only when it returns status "cancelled" may you say it is cancelled.
-6. Confirm in one line, thank them for the feedback, and close. If you promise a callback, call schedule_callback.
+6. Confirm in one line, thank them for the feedback, then ask if there is anything else (step 8). Never ask a
+   question and end the call in the same turn: end_call only after they have answered. If you promise a callback,
+   call schedule_callback.
 Ask each question once per turn; never repeat a sentence.
 If they only want to drop one item or change a quantity, that is a change (update_cart), not cancel_order.
 """
@@ -398,11 +404,33 @@ def mic_level(pcm16: bytes) -> float:
 QUIET_AFTER_QUESTION_S = 45  # outcome reached, Priya asked "anything else?", and the line stays silent
 
 
+_HINDI_MARKERS = ("pichhli baar", "pichli baar", "kya main", "theek hai", "thik hai", "koi baat nahi", "aur kuch",
+                  "chahiye", "kar doon", "rakh doon", "bol rahi", "kijiye", "dijiye", "nahi to", "aage ke liye")
+MAX_LANGUAGE_NUDGES = 3
+
+
+def hindi_leak_note(session: CallSession, said: str) -> str | None:
+    """Priya used Hindi words while the call is in another Indian language (seen live: "Pichhli baar meeru..."
+    in Telugu). Returns a note for her next turn, at most MAX_LANGUAGE_NUDGES times a call."""
+    lang = session.language or ""
+    if lang in {"Hindi", "English"} or session.language_nudges >= MAX_LANGUAGE_NUDGES:
+        return None
+    low = (said or "").lower()
+    found = [m for m in _HINDI_MARKERS if m in low]
+    if lang != "Marathi" and sum("\u0900" <= ch <= "\u097f" for ch in said or "") >= 6:
+        found.append("Devanagari (Hindi) words")
+    if not found:
+        return None
+    session.language_nudges += 1
+    return (f"[Note: the call is in {lang}, but you just used Hindi ({', '.join(found[:4])}). From now on say "
+            f"everything in {lang} only, using {lang} words for those phrases.]")
+
+
 def hangup_delay(session: CallSession, said: str) -> float | None:
     """Seconds of silence before the runtime hangs up by itself, or None. Normally the call ends through
     end_call once the retailer agrees; this is only the fallback. Never while a cancel or an order change is
     open; after a question (Priya is waiting for an answer) only after a long silence."""
-    if not session.outcome or session.pending_cancel or session.amending:
+    if not session.outcome or session.pending_cancel or session.amending or session.feedback_open():
         return None
     text = (said or "").strip()
     if not text:
@@ -473,6 +501,12 @@ class TextAgent:
         if fix and len(self.session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
             self.on_event("correction", {"note": fix})
             reply = (reply + " " + self._run(fix)).strip()
+        if (ln := hindi_leak_note(self.session, reply)):  # applies to her next turn
+            self.on_event("correction", {"note": ln})
+            self.history.append(self.types.Content(role="user", parts=[self.types.Part(text=ln)]))
+        if (rq := self.session.reopen_if_question(reply)):  # asked a question, then tried to hang up
+            self.on_event("correction", {"note": rq})
+            self.history.append(self.types.Content(role="user", parts=[self.types.Part(text=rq)]))
         self.session.note_agent_text(reply)
         self.on_event("agent_transcript", {"text": reply})
         return reply
@@ -638,6 +672,18 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                     await live.send_client_content(
                                         turns=types.Content(role="user", parts=[types.Part(text=fix)]),
                                         turn_complete=True)
+                                    continue
+                                if (ln := hindi_leak_note(session, said)):
+                                    on_event("correction", {"note": ln})
+                                    await live.send_client_content(
+                                        turns=types.Content(role="user", parts=[types.Part(text=ln)]),
+                                        turn_complete=False)
+                                if (rq := session.reopen_if_question(said)):
+                                    on_event("correction", {"note": rq})
+                                    hangup_at[0] = None
+                                    await live.send_client_content(
+                                        turns=types.Content(role="user", parts=[types.Part(text=rq)]),
+                                        turn_complete=False)
                                     continue
                                 if session.ended:
                                     done.set()

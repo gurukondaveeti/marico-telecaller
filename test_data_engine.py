@@ -220,7 +220,7 @@ def test_feedback_after_cancel_is_captured(store, tmp_path):
     s, sku = _placed(store)
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     r = _cancel(s, {"reason_category": "ENOUGH_STOCK", "details": "maal pada hai"})
-    assert "behtar" in r["instruction"]                       # agent is told to ask the improvement question
+    assert "do better" in r["instruction"]                    # agent is told to ask the improvement question
     s.note_user_turn("chhote pack laao, aur credit 15 din ka do")
     s.close()
     last = json.loads((tmp_path / "cancellations.jsonl").read_text(encoding="utf-8").splitlines()[-1])
@@ -260,8 +260,12 @@ def test_cancel_before_confirmation_logs_reason(store, tmp_path):
     s = session(store)
     sku = in_stock_sku(store, "R002")["SKU_ID"]
     s.call_tool("update_cart", {"sku_id": sku, "qty": 2, "action": "add"})
-    r = _cancel(s, {"reason_category": "ENOUGH_STOCK", "details": "abhi maal pada hai",
-                    "improvement_suggestion": "call after 15 days"})
+    s.note_user_turn("order cancel kar do")
+    s.call_tool("cancel_order", {})
+    s.note_user_turn("abhi maal kaafi pada hai")
+    s.note_user_turn("15 din baad call karna")          # their answer to "what could we do better"
+    r = s.call_tool("cancel_order", {"reason_category": "ENOUGH_STOCK", "details": "abhi maal pada hai",
+                                     "improvement_suggestion": "call after 15 days"})
     assert r["ok"] and r["stage"] == "BEFORE_CONFIRMATION" and not s.cart
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "empty_cart"
     log = (tmp_path / "cancellations.jsonl").read_text(encoding="utf-8")
@@ -556,3 +560,29 @@ def test_end_call_only_when_nothing_is_open(store):
     r = s.call_tool("end_call", {"reason": "retailer said that's all"})
     assert r["ok"] and s.ended and s.outcome == "ORDER_PLACED"
     assert s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 1, "action": "add"})["error"] == "call_ended"
+
+
+
+def test_invented_improvement_is_dropped_and_call_waits_for_feedback(store, tmp_path):
+    """CALL-9375158E: she completed the cancel in the reason turn with a made-up suggestion and said goodbye."""
+    s, sku = _placed(store)
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    s.note_user_turn("Order cancel chesey")
+    s.call_tool("cancel_order", {})
+    s.note_user_turn("Rates ekkuva unnai")
+    r = s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH", "details": "rates high",
+                                     "improvement_suggestion": "Lower the rates"})
+    assert r["status"] == "cancelled" and r["improvement_suggestion"] == ""
+    assert "do better" in r["instruction"] and s.feedback_open()
+    assert s.call_tool("end_call", {})["error"] == "feedback_question_open"
+    s.note_user_turn("Chinna packs pettandi")
+    assert not s.feedback_open() and s.call_tool("end_call", {})["ok"]
+
+
+def test_question_then_end_call_reopens_the_call(store):
+    s = session(store)
+    s.outcome = "CALLBACK_SCHEDULED"
+    assert s.call_tool("end_call", {})["ok"] and s.ended
+    assert s.reopen_if_question("Malli eppudu call cheyyamantaru?") and not s.ended
+    assert s.call_tool("end_call", {})["ok"]
+    assert s.reopen_if_question("Dhanyavadalu, malli kaluddam.") is None and s.ended

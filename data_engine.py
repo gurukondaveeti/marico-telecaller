@@ -436,6 +436,7 @@ class CallSession:
     cancelled_orders: list = field(default_factory=list)  # orders placed then cancelled in this call
     amending: bool = False  # the retailer is changing a placed order; changes are saved only on re-confirmation
     end_reason: str | None = None  # set by end_call
+    language_nudges: int = 0  # times the runtime told her to drop Hindi words
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
@@ -869,11 +870,33 @@ class CallSession:
             return {"ok": False, "error": "change_not_saved",
                     "message": f"The retailer changed placed order {self.order_id} but the change is not confirmed. "
                                "Read it back and ask for a yes, or ask if they want to keep the original order."}
+        if self.feedback_open():
+            return {"ok": False, "error": "feedback_question_open",
+                    "message": "You asked what Marico could do better and the retailer has not answered yet. Wait "
+                               "for their answer before ending the call."}
         self.end_reason = reason or "retailer agreed to end"
         if not self.outcome:
             self.outcome = "NO_ORDER" if not self.cart else "ABANDONED_WITH_CART"
         self.ended = True
         return {"ok": True, "instruction": "Say one short, warm goodbye in their language now. Nothing else."}
+
+    def feedback_open(self) -> bool:
+        """Priya asked (or must ask) what Marico could do better after a cancel and the retailer has not answered."""
+        return bool(self.completed_cancel and not self.completed_cancel["has_improvement"]
+                    and not self._retailer_words_since(self.completed_cancel["turn"]))
+
+    def reopen_if_question(self, said: str) -> str | None:
+        """Runtime check after Priya's turn: if end_call ran but her last words were a question, the call is NOT
+        over; reopen it and return a note telling her to wait for the answer."""
+        import re
+        if not (self.ended and self.end_reason) or self._logged:
+            return None
+        text = re.sub(r"[\s.!\"'\u0964]+$", "", said or "")
+        if not text.endswith(("?", "\uff1f")):
+            return None
+        self.ended, self.end_reason = False, None
+        return ("[System check: you asked the retailer a question and tried to end the call in the same turn. The call "
+                "is still on. Wait for their answer; end_call only after they have answered.]")
 
     # ── Tool 9 ──────────────────────────────────────────────────────────────
     def cancel_order(self, reason_category: str = "OTHER", details: str = "", improvement_suggestion: str = "",
@@ -899,7 +922,7 @@ class CallSession:
         if self.pending_cancel is None:
             self.pending_cancel = {"user_turn": self.user_turns, "at": datetime.now().isoformat(timespec="seconds")}
             return {"ok": True, "status": "cancel_requested_not_done", "order_status": self._order_status(),
-                    "instruction": "The order is NOT cancelled yet and is still active. Say 'Bilkul ji' and ask ONE "
+                    "instruction": "The order is NOT cancelled yet and is still active. Reassure them briefly and ask ONE "
                                    "gentle question about why. Offer one fix if the reason is fixable. If they still "
                                    "want to cancel, ask what Marico could do better. After they answer, you MUST call "
                                    "cancel_order again to complete it (or with retailer_changed_mind=true if they keep "
@@ -907,6 +930,10 @@ class CallSession:
         if self.user_turns <= self.pending_cancel["user_turn"]:
             return {"ok": True, "status": "waiting_for_retailer_answer", "order_status": self._order_status(),
                     "instruction": "Still not cancelled. Ask why and wait for the retailer to answer, then call again."}
+        if improvement_suggestion.strip() and self.user_turns <= self.pending_cancel["user_turn"] + 1:
+            # The retailer has spoken only once since asking to cancel (their reason), so they cannot have answered
+            # "what could we do better" yet: a suggestion here was invented (seen live). Ask for it instead.
+            improvement_suggestion = ""
         return self._complete_cancel(cat, details, improvement_suggestion)
 
     def _order_status(self) -> str:
@@ -971,8 +998,9 @@ class CallSession:
                      "different order instead, take it now. If you promise a callback, call schedule_callback. Never "
                      "mention schemes. Otherwise close politely.")
         else:
-            instr = ("Confirm in one line that it is cancelled, then ask exactly once: 'Aage ke liye hum kya behtar "
-                     "kar sakte hain?' (in their language) and listen. Their answer is recorded automatically. If they want a "
+            instr = ("Confirm in one line that it is cancelled, then ask exactly once, in the retailer's current "
+                     "language, what Marico could do better next time, and STOP: wait for the answer (do not end the "
+                     "call in this turn). Their answer is recorded automatically. If they want a "
                      "different order instead, take it now; otherwise thank them and close. If you promise a callback, call schedule_callback. Never mention schemes.")
         return {"ok": True, "status": "cancelled", **rec, "message": msg, "instruction": instr}
 

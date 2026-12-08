@@ -269,3 +269,25 @@ def test_yes_to_an_unsaved_change_nudges_the_save(tmp_path):
     s.note_user_turn("2 kar do")
     s.call_tool("update_cart", {"sku_id": sku, "qty": 2, "action": "update"})
     assert "CHANGE" in confirm_note(s, "ठीक है")
+
+
+
+def test_hindi_words_in_telugu_are_flagged(tmp_path):
+    from voice_agent import MAX_LANGUAGE_NUDGES, hindi_leak_note
+    s = CallSession(DataStore(out_dir=tmp_path), "R074")
+    s.language = "Telugu"
+    assert "Telugu" in hindi_leak_note(s, "Pichhli baar meeru 20 items teesukunnaru.")
+    assert hindi_leak_note(s, "Gatha saari meeru 20 teesukunnaru andi.") is None
+    s.language = "Hindi"
+    assert hindi_leak_note(s, "Pichhli baar aapne 20 liye the.") is None
+    s.language = "Telugu"
+    for _ in range(MAX_LANGUAGE_NUDGES):
+        hindi_leak_note(s, "theek hai")
+    assert hindi_leak_note(s, "theek hai") is None                       # capped per call
+
+
+def test_prompt_quotes_no_hindi_phrases_as_lines_to_say(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R074"))
+    for phrase in ("Kya main yeh order confirm kar doon", "Aur kuch chahiye", "Aage ke liye", "Bilkul ji",
+                   "Pichhli baar 500"):
+        assert phrase not in p
