@@ -13,7 +13,7 @@ import json
 from google.genai import types
 
 from data_engine import CallSession, DataStore
-from voice_agent import MAX_CLAIM_CORRECTIONS, human_note, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
+from voice_agent import one_reply, MAX_CLAIM_CORRECTIONS, human_note, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
 
 SCENARIOS = {
     "order": [
@@ -41,6 +41,16 @@ SCENARIOS = {
         "ఇంతే, ఇంకేమీ వద్దు.",
         "సరే, కన్ఫర్మ్ చేయండి.",
         "Okay, thank you. When will it be delivered?",
+    ],
+    "loop": [  # Telugu, from CALL-45C9AAB8 / CALL-1C55F6B1 (use --retailer R014): yes to last time's quantity,
+               # a correction, then confirm. Checks one reply per turn and no order without the retailer's yes.
+        "Avunandi, nenu Kumar Stores owner ni.",
+        "Matladudam andi.",
+        "Avunandi, kavalandi.",
+        "Ledu, padhi peeculu cheseyandi.",
+        "Inkemi ledu andi.",
+        "Sare andi, confirm cheyandi.",
+        "Ledu, chalu andi.",
     ],
 }
 TURNS = SCENARIOS["order"]
@@ -72,7 +82,7 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                         model_text = hn + " " + model_text
                 await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=model_text)]),
                                                turn_complete=True)
-                buf, audio = [], [0]
+                buf, audio, segs, cur = [], [0], [], []
 
                 async def collect():
                     waiting = True
@@ -92,11 +102,15 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                             if sc:
                                 if sc.output_transcription and sc.output_transcription.text:
                                     buf.append(sc.output_transcription.text)
+                                    cur.append(sc.output_transcription.text)
                                 if sc.model_turn:
                                     for p in sc.model_turn.parts or []:
                                         if p.inline_data and p.inline_data.data:
                                             audio[0] += len(p.inline_data.data)
                                 if sc.turn_complete:
+                                    if "".join(cur).strip():
+                                        segs.append("".join(cur).strip())
+                                    cur.clear()
                                     break
                         waiting = tool_used
 
@@ -104,8 +118,14 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                     await asyncio.wait_for(collect(), timeout=REPLY_TIMEOUT_S)
                 except asyncio.TimeoutError:  # model went quiet after a tool result: move on, don't hang
                     buf.append(f"  (no reply within {REPLY_TIMEOUT_S}s)")
+                # Same rule as the voice call: after her question, further replies are held back (not heard).
+                heard, held = one_reply(segs)
+                if held:
+                    session.held_back.append({"turn": session.user_turns, "text": " ".join(held)})
+                    console_events("held_back", {"text": " | ".join(held)})
+                buf = [heard] if segs else buf
                 session.note_agent_text("".join(buf))
-                console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{audio[0]} bytes audio]"})
+                console_events("agent_transcript", {"text": "".join(buf).strip() + f"  [{len(segs)} model turns]"})
                 # Guard, same as voice mode: a false "confirmed"/"cancelled" claim gets corrected at once.
                 fix = session.check_agent_claims("".join(buf))
                 if fix and len(session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
@@ -123,7 +143,8 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                     break
     finally:  # always log the call, even if the connection drops
         print("\nCall log:", json.dumps(session.close(), ensure_ascii=False))
-        print("Order:", session.order_id, "| outcome:", session.outcome)
+        print("Order:", session.order_id, "| outcome:", session.outcome,
+              "| replies held back:", len(session.held_back))
         cancels = [e for e in session.events if e["tool"] == "cancel_order"]
         for e in cancels:
             print("  cancel_order ->", e["result"].get("status") or e["result"].get("error"))
