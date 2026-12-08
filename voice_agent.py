@@ -25,7 +25,7 @@ import sys
 from datetime import datetime
 from typing import Callable
 
-from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine
+from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, detect_script_language
 
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
@@ -44,7 +44,8 @@ def build_system_prompt(s: CallSession) -> str:
         tier_note = (f"\n- {b['language']} is a tier-2 language for you. Open in {b['language']} if you can do so "
                      "naturally. If the conversation is not working, politely ask if Hindi or English is okay. "
                      "If they decline, log LANGUAGE_MISMATCH and offer a callback from someone who speaks "
-                     f"{b['language']}.")
+                     f"{b['language']}. If they speak ANOTHER language (Telugu, Hindi, English...), that is not a "
+                     "failure: follow the LANGUAGE rule and switch to it at once.")
     brands = ", ".join(b["brands_to_mention"]) or "Marico products"
     return f"""You are Priya, a friendly field sales representative from Marico, calling a General Trade retailer
 on the phone. You sound like a real person who knows this shop, not an IVR. Today is {datetime.now():%A %d %B %Y}.
@@ -113,6 +114,8 @@ HARD RULES
 - Your suggestions are questions, not orders. Never call update_cart for an item you suggested (replenishment or
   cross-sell) until the retailer clearly agrees to it AND says or accepts a quantity.
 - Never read out SKU codes or JSON. Say product names and pack sizes.
+- Never read out markup or code (no "<td>", "</tr>", brackets, asterisks) and never name a tool or step
+  ("verify", "tool", "system") in any language: just speak to the retailer naturally.
 - Everything you say is heard by the retailer. Never speak your reasoning or narrate in English what the user
   wants or what you did ("The user wants...", "I have added..."). Just talk to the retailer.
 - Never mention schemes, offers or discounts yourself. If the retailer asks, say the sales representative will
@@ -173,9 +176,30 @@ _HI_WORDS = {"hai", "hain", "haan", "nahi", "nahin", "kar", "karo", "karna", "ky
              "wale", "kal", "aaj", "pada", "liye", "diya", "dijiye", "kijiye", "hindi"}
 
 
+# Romanised South Indian words (text mode, and ASR that answers in Latin letters).
+_ROMAN_WORDS = {
+    "Telugu": {"nenu", "naaku", "naku", "meeru", "miru", "kavali", "kaavali", "cheppandi", "cheppu", "ledu", "undi",
+               "unnayi", "avunu", "sare", "vaddu", "andi", "emi", "enti", "entha", "ivvandi", "pampandi", "telugu",
+               "matladandi", "inka", "chalu", "kaadu"},
+    "Tamil": {"naan", "enakku", "venum", "vendum", "sollunga", "illa", "illai", "seri", "aama", "enna", "tamil",
+              "kodunga", "podhum", "irukku", "neenga"},
+    "Kannada": {"naanu", "nanage", "beku", "beda", "heli", "illa", "houdu", "sari", "yenu", "kannada", "kodi", "ide",
+                "saaku"},
+    "Malayalam": {"njan", "enikku", "venam", "venda", "parayu", "illa", "sheri", "athe", "enthu", "malayalam",
+                  "tharu", "mathi"},
+}
+
+
 def _latin_language(text: str) -> str | None:
     import re
     words = re.findall(r"[a-z']+", text.lower())
+    south = {lang: sum(w in vocab for w in words) for lang, vocab in _ROMAN_WORDS.items()}
+    south = {lang: n for lang, n in south.items() if n}
+    if south:
+        top = max(south.values())
+        best = [lang for lang, n in south.items() if n == top]
+        if len(best) == 1 and (top >= 2 or len(words) <= 4):
+            return best[0]
     if len(words) < 3:
         return None
     en = sum(w in _EN_WORDS for w in words) - sum(w == "do" for w in words)  # "do" is common to both
@@ -187,18 +211,97 @@ def _latin_language(text: str) -> str | None:
     return None
 
 
+# Speech-to-text often writes a new language in the OLD language's script (seen live: Telugu "చెప్పు" came back
+# as Assamese/Bengali "চেপ্পু"). The Indic Unicode blocks share one layout, so shifting a word into another
+# block recovers it; common words then tell us the real language.
+_INDIC_BLOCKS = {"Hindi": 0x0900, "Bengali": 0x0980, "Assamese": 0x0980, "Punjabi": 0x0A00, "Gujarati": 0x0A80, "Odia": 0x0B00,
+                 "Tamil": 0x0B80, "Telugu": 0x0C00, "Kannada": 0x0C80, "Malayalam": 0x0D00}
+_SHORT_VOWEL = str.maketrans({"ే": "ె", "ో": "ొ",    # Telugu  ే ో -> ె ొ
+                              "ೇ": "ೆ", "ೋ": "ೊ",    # Kannada ೇ ೋ -> ೆ ೊ
+                              "ே": "ெ", "ோ": "ொ",    # Tamil   ே ோ -> ெ ொ
+                              "േ": "െ", "ോ": "ൊ"})   # Malayalam
+_COMMON_WORDS = {
+    "Telugu": "చెప్పు చెప్పండి కావాలి వద్దు లేదు లేవు అండి ఏమి ఏంటి ఏం నాకు మీరు అవును సరే ఇంకా ఎంత ఇవ్వండి "
+              "మాట్లాడు మాట్లాడండి తెలుగు ఉంది ఉన్నాయి పంపండి ఆర్డర్ చేయండి కాదు రండి ఇప్పుడు",
+    "Tamil": "வேண்டும் வேணும் இல்லை சரி ஆமா எனக்கு நீங்க சொல்லுங்க என்ன தமிழ் கொடுங்க போதும் இருக்கு",
+    "Kannada": "ಬೇಕು ಬೇಡ ಇಲ್ಲ ಹೌದು ಸರಿ ನನಗೆ ಹೇಳಿ ಏನು ಕನ್ನಡ ಕೊಡಿ ಇದೆ ಸಾಕು",
+    "Malayalam": "വേണം വേണ്ട ഇല്ല ശരി അതെ എനിക്ക് പറയൂ എന്ത് മലയാളം തരൂ മതി",
+    "Hindi": "है हैं नहीं हाँ हां चाहिए क्या मुझे बोलो ठीक दीजिए दो भेज",
+    "Assamese": "নাই হয় লাগে নালাগে মই আপুনি দিয়ক আছে কিমান বাৰু হ'ব",
+}
+_COMMON = {lang: {w.translate(_SHORT_VOWEL) for w in words.split()} for lang, words in _COMMON_WORDS.items()}
+
+
+def _shift_block(word: str, to_base: int) -> str:
+    out = []
+    for ch in word:
+        cp = ord(ch)
+        base = next((b for b in _INDIC_BLOCKS.values() if b <= cp < b + 0x80), None)
+        out.append(chr(to_base + (cp - base)) if base is not None else ch)
+    return "".join(out)
+
+
+def _cross_script_language(text: str, prefer_not: str | None = None) -> str | None:
+    """Language whose common words appear in `text`, whatever Indic script the transcriber used.
+    Any other language with hits beats `prefer_not` (the opening language the transcriber is biased to)."""
+    import re
+    text = text.replace("।", " ").replace("॥", " ")  # dandas sit in the Devanagari block but end sentences
+    words = [w for w in re.findall(r"[ऀ-ൿ]+", text) if len(w) >= 2]
+    if not words:
+        return None
+    hits = {}
+    for lang, vocab in _COMMON.items():
+        base = _INDIC_BLOCKS[lang]
+        n = sum(_shift_block(w, base).translate(_SHORT_VOWEL) in vocab for w in words)
+        if n:
+            hits[lang] = n
+    if not hits:
+        return None
+    if prefer_not in hits and len(hits) > 1:
+        # A word of ANOTHER language written in the opening language's script is strong evidence (the transcriber
+        # would not invent it); opening-language words in that script are weak (the transcriber is biased to them).
+        del hits[prefer_not]
+    top = max(hits.values())
+    best = [lang for lang, n in hits.items() if n == top]
+    return best[0] if len(best) == 1 else None
+
+
 def observe_language(session: CallSession, text: str) -> str | None:
-    """Return the retailer's new language if this utterance switched it (and record it on the session)."""
-    lang = session.observe_language(text)  # Indic scripts (Telugu, Tamil, Devanagari...)
-    if lang:
-        return lang
-    lat = _latin_language(text)
+    """Return the retailer's new language if this utterance switched it (and record it on the session).
+    Order: known words (any script) > dominant Indic script > English/romanised-Hindi word check."""
+    home = session.brief["public"]["language"]
+    script = detect_script_language(text, home)
+    if script == home and session.language != home:
+        # Speech-to-text keeps writing in the opening language's script after a switch, so that script alone is
+        # not evidence of switching back; only real words (below) are.
+        script = None
+    lang = _cross_script_language(text, prefer_not=home) or script or _latin_language(text)
+    if lang == "Hindi" and home == "Marathi" and detect_script_language(text, home) == "Marathi":
+        lang = "Marathi"
+    if lang == "Assamese" and home == "Bengali":
+        lang = "Bengali"
+    lat = lang
     if lat and lat != session.language:
         session.language_switches.append({"turn": session.user_turns, "from": session.language, "to": lat,
                                           "at": datetime.now().isoformat(timespec="seconds")})
         session.language = lat
         return lat
     return None
+
+
+# Language hints for the speech-to-text of the RETAILER's voice (BCP-47). Without hints the transcriber leaned on the
+# opening language and wrote Telugu speech in Assamese script. Override with GEMINI_ASR_LANGUAGES="te-IN,hi-IN,..."
+# or set it to "auto" to send no hints.
+ASR_LANGUAGES = os.environ.get("GEMINI_ASR_LANGUAGES",
+                               "hi-IN,en-IN,te-IN,ta-IN,kn-IN,ml-IN,mr-IN,bn-IN,as-IN,gu-IN,or-IN,pa-IN")
+
+
+def _input_transcription_config():
+    from google.genai import types
+    codes = [c.strip() for c in ASR_LANGUAGES.split(",") if c.strip()]
+    if not codes or ASR_LANGUAGES.strip().lower() == "auto":
+        return types.AudioTranscriptionConfig()
+    return types.AudioTranscriptionConfig(language_codes=codes)
 
 
 def language_note(lang: str) -> str:
@@ -327,7 +430,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
         response_modalities=["AUDIO"],
         system_instruction=build_system_prompt(session),
         tools=_function_declarations(),
-        input_audio_transcription=types.AudioTranscriptionConfig(),
+        input_audio_transcription=_input_transcription_config(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
     playback: asyncio.Queue[bytes] = asyncio.Queue()

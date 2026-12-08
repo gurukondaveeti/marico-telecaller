@@ -143,3 +143,44 @@ def test_true_confirmation_is_not_flagged(tmp_path):
     s.call_tool("get_cart_summary")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     assert s.check_agent_claims("Aapka order confirm ho gaya hai!") is None
+
+
+def test_call_81163acb_telugu_in_assamese_script_switches(tmp_path):
+    """Real voice call: Assamese opening, retailer spoke Telugu, ASR wrote it in Assamese/Bengali script."""
+    from voice_agent import observe_language
+    s = CallSession(DataStore(out_dir=tmp_path), "R080")             # opening language Assamese
+    assert s.language == "Assamese"
+    assert observe_language(s, "নাই নাই। চেপ্পু।") == "Telugu"         # "చెప్పు" written in Bengali script
+    assert observe_language(s, "অ' হয়, হয়। সেইটো চেপ্পু।") is None    # still Telugu
+    assert observe_language(s, "নাগে, আমি একদম খালি আছোঁ।") is None    # Assamese script alone doesn't switch back
+    assert observe_language(s, "నేను ఏ భాషలో మాట్లాడుతున్నానో అర్థమవుతుందా మీకు?") is None
+    assert s.language == "Telugu"
+    assert observe_language(s, "মই অসমীয়াত কথা কম, বাৰু মোক দিয়ক") == "Assamese"   # real Assamese words do
+
+
+def test_assamese_call_stays_assamese(tmp_path):
+    from voice_agent import observe_language
+    s = CallSession(DataStore(out_dir=tmp_path), "R080")
+    assert observe_language(s, "হয়, মই আছোঁ। কি লাগে?") is None and s.language == "Assamese"
+
+
+def test_romanised_south_indian_words(tmp_path):
+    from voice_agent import observe_language
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    assert observe_language(s, "nenu cheppanu kada, naaku 4 kavali") == "Telugu"
+    assert observe_language(s, "enakku 4 venum, sollunga") == "Tamil"
+    assert observe_language(s, "nanage 4 beku, heli") == "Kannada"
+    assert observe_language(s, "enikku 4 venam") == "Malayalam"
+    assert observe_language(s, "Okay, thank you. When will it be delivered?") == "English"
+
+
+def test_asr_language_hints_configurable(monkeypatch):
+    import voice_agent
+    assert "te-IN" in voice_agent._input_transcription_config().language_codes
+    monkeypatch.setattr(voice_agent, "ASR_LANGUAGES", "auto")
+    assert not voice_agent._input_transcription_config().language_codes
+
+
+def test_prompt_tier2_note_allows_switch(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R080"))
+    assert "switch to it at once" in p and "</tr>" in p
