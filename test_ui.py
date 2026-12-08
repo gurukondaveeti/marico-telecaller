@@ -101,3 +101,14 @@ def test_model_error_is_shown_and_call_can_end(tmp_path):
     ev = c.get("/api/events").json()["events"]
     assert any(e["kind"] == "error" and "429" in e["data"]["message"] for e in ev)
     assert c.post("/api/call/hangup").json()["outcome"] == "NO_ORDER"
+
+
+def test_broken_output_files_do_not_break_the_page(tmp_path):
+    (tmp_path / "orders").mkdir()
+    (tmp_path / "orders" / "ORD-EMPTY.json").write_text("", encoding="utf-8")       # left by a crashed run
+    (tmp_path / "call_log.jsonl").write_text('{"call_id": "C1", "verified": true}\n{"call_id": "C2", "verif\n',
+                                             encoding="utf-8")
+    c = _app(tmp_path)
+    k = c.get("/api/kpis")
+    assert k.status_code == 200 and k.json()["calls"] == 1 and k.json()["orders"] == 0
+    assert c.get("/api/outputs").status_code == 200

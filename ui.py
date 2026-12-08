@@ -30,6 +30,28 @@ from data_engine import CallSession, DataStore, DecisionEngine
 from voice_agent import LIVE_MODEL, TEXT_MODEL, TextAgent, run_voice
 
 
+def _read_json(p: Path) -> dict | None:
+    """One output file; None if it is empty or half-written (e.g. left by a crashed run)."""
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _read_jsonl(p: Path) -> list[dict]:
+    if not p.exists():
+        return []
+    out = []
+    for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except ValueError:  # a half-written line from a crashed run
+            continue
+    return out
+
+
 class StartReq(BaseModel):
     retailer_id: str
     mode: str = "text"  # text | voice
@@ -142,24 +164,16 @@ class Console:
             if (out / "orders").exists() else []
 
         def tail(name: str, n: int = 8) -> list[dict]:
-            p = out / f"{name}.jsonl"
-            if not p.exists():
-                return []
-            lines = p.read_text(encoding="utf-8").splitlines()[-n:]
-            return [json.loads(l) for l in reversed(lines) if l.strip()]
+            return list(reversed(_read_jsonl(out / f"{name}.jsonl")[-n:]))
 
-        return {"orders": [json.loads(p.read_text(encoding="utf-8")) for p in orders],
+        return {"orders": [o for o in map(_read_json, orders) if o],
                 "cancellations": tail("cancellations"), "callbacks": tail("callbacks"),
                 "escalations": tail("escalations"), "insights": tail("insights"), "dnc_updates": tail("dnc_updates")}
 
     def kpis(self) -> dict:
         out = self.store.out_dir
-        calls = []
-        if (out / "call_log.jsonl").exists():
-            calls = [json.loads(l) for l in (out / "call_log.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-        orders = []
-        if (out / "orders").exists():
-            orders = [json.loads(p.read_text(encoding="utf-8")) for p in (out / "orders").glob("*.json")]
+        calls = _read_jsonl(out / "call_log.jsonl")
+        orders = [o for o in map(_read_json, (out / "orders").glob("*.json")) if o] if (out / "orders").exists() else []
         live = [o for o in orders if o.get("confirmation_status") == "CONFIRMED"]
         value = sum(o["total_value_inr"] for o in live)
         verified = [c for c in calls if c.get("verified")]
