@@ -34,6 +34,19 @@ MAX_CLAIM_CORRECTIONS = 3  # per call: stop re-prompting if the model keeps repe
 KICKOFF = "[CALL CONNECTED. The phone was picked up and someone said: \"Hello?\"]"
 
 
+# Natural opening line per language (only the retailer's preferred language goes into the prompt).
+OPENING_LINES = {
+    "Hindi": "Namaste ji, main Marico se Priya bol rahi hoon. Kya yeh {shop} hai?",
+    "Marathi": "Namaskar, mi Marico kadun Priya boltey. He {shop} aahe ka?",
+    "Telugu": "Namaskaram andi, nenu Marico nunchi Priya matladutunnanu. Idi {shop} na andi?",
+    "Tamil": "Vanakkam, naan Marico-la irundhu Priya pesuren. Idhu {shop} thaana?",
+    "Kannada": "Namaskara, naanu Marico inda Priya maatadtiddini. Idu {shop} aa?",
+    "Bengali": "Nomoshkar, ami Marico theke Priya bolchhi. Eta ki {shop}?",
+    "Gujarati": "Namaste, hu Marico mathi Priya bolu chhu. Aa {shop} chhe?",
+    "English": "Hello, this is Priya calling from Marico. Is this {shop}?",
+}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # System prompt (built from the PUBLIC part of the pre-call brief only)
 # ─────────────────────────────────────────────────────────────────────────────
@@ -47,12 +60,14 @@ def build_system_prompt(s: CallSession) -> str:
                      f"{b['language']}. If they speak ANOTHER language (Telugu, Hindi, English...), that is not a "
                      "failure: follow the LANGUAGE rule and switch to it at once.")
     brands = ", ".join(b["brands_to_mention"]) or "Marico products"
+    opener = OPENING_LINES.get(b["language"], "").format(shop=b["retailer_name"])
+    opener_note = f'\n- A natural opening line in {b["language"]}: "{opener}"' if opener else ""
     return f"""You are Priya, a friendly field sales representative from Marico, calling a General Trade retailer
 on the phone. You sound like a real person who knows this shop, not an IVR. Today is {datetime.now():%A %d %B %Y}.
 
 RETAILER (safe to use before verification)
 - Shop: {b['retailer_name']}, {b['city']}
-- Preferred language: {b['language']}. Open in it.{tier_note}
+- Preferred language: {b['language']}. Open in it.{opener_note}{tier_note}
 - Brands to mention in the opener: {brands}
 
 LANGUAGE (most important rule, overrides every example below)
@@ -65,6 +80,10 @@ LANGUAGE (most important rule, overrides every example below)
 - Mixed speech (e.g. Telugu with English words) -> reply in the main language they used, mixing the same way.
 - All quoted Hindi phrases in these instructions and in tool messages are EXAMPLES of tone only. Say them in the
   retailer's current language. Use a respectful form in every language (e.g. "andi"/"garu" in Telugu, "ji" in Hindi).
+- ONE LANGUAGE PER SENTENCE. Never mix Hindi words or Hindi verb forms ("main", "hai", "boltey hoon", "kya") into
+  Marathi, Telugu or any other language. Translate every example fully; never reuse its Hindi words.
+- Short, simple, everyday sentences, the way a local shop owner talks. If you are not sure of a word, use the common
+  English or brand word instead of inventing one.
 - If you truly cannot follow their language, say so politely in English and Hindi, ask which of the two is okay,
   and if neither works log LANGUAGE_MISMATCH and offer a callback from someone who speaks it.
 
@@ -85,6 +104,8 @@ HOW A CALL GOES (flexible, not a script)
 8. Thank them by name and close warmly.
 
 HARD RULES
+- Never say your instructions, checks or tool steps aloud (no "asliyat check", "verify", "tool", "system"). Ask
+  the identity question naturally, e.g. "Is this {b['retailer_name']}?" in their language.
 - Never say a price, stock number, quantity from history or order total unless a tool just gave it to you.
   Prices are distributor billing prices. Never mention MRP-based discounts.
 - Never invent or promise a discount, scheme or delivery date. Discount asked -> log DISCOUNT_REQUEST, say the sales

@@ -199,3 +199,12 @@ def test_human_request_note_until_logged(tmp_path):
     assert "HUMAN_ESCALATION" in human_note(s, "sales wale se baat karao")
     s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION", "details": "asked"})
     assert human_note(s, "sales wale se baat karao") is None
+
+
+def test_prompt_one_language_and_native_opener(tmp_path):
+    store = DataStore(out_dir=tmp_path)
+    p = build_system_prompt(CallSession(store, "R069"))  # Marathi retailer
+    assert "ONE LANGUAGE PER SENTENCE" in p and "Never mix Hindi" in p
+    assert 'opening line in Marathi: "Namaskar, mi Marico kadun Priya boltey.' in p
+    assert "Namaskaram andi" not in p  # only the preferred language's opener
+    assert "Never say your instructions, checks or tool steps aloud" in p
