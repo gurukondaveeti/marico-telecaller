@@ -277,11 +277,18 @@ def build_setups(store: DataStore) -> dict[str, Setup]:
 # ═════════════════════════════════════════════════════════════════════════════
 # 2. CALL: simulated retailer <-> real agent
 # ═════════════════════════════════════════════════════════════════════════════
-class RetryingClient:
-    """Wraps a google-genai client: retries 429 / 5xx with backoff, and keeps >= pace seconds between calls."""
+class ApiUnavailable(RuntimeError):
+    """The API is out of quota or overloaded for longer than we are willing to wait: stop the run, keep the report."""
 
-    def __init__(self, client, pace: float = 0.0, max_tries: int = 6):
+
+class RetryingClient:
+    """Wraps a google-genai client: retries 429 / 5xx with backoff, and keeps >= pace seconds between calls.
+    Never sleeps longer than max_wait for one retry: a daily-quota 429 asks for ~11 hours, so it raises
+    ApiUnavailable instead and the run ends with a partial report."""
+
+    def __init__(self, client, pace: float = 0.0, max_tries: int = 6, max_wait: float = 120.0):
         self._c, self.pace, self.max_tries, self._last = client, pace, max_tries, 0.0
+        self.max_wait = max_wait
         self.models = self
         self.calls = 0
 
@@ -298,10 +305,16 @@ class RetryingClient:
                 msg = str(e)
                 transient = any(k in msg for k in ("429", "RESOURCE_EXHAUSTED", "500", "503", "UNAVAILABLE",
                                                    "DEADLINE", "overloaded"))
-                if not transient or attempt == self.max_tries - 1:
+                if not transient:
                     raise
                 m = re.search(r"retry(?:Delay)?['\"]?:\s*['\"]?(\d+(?:\.\d+)?)s", msg)
                 delay = float(m.group(1)) + 1 if m else min(60, 4 * 2 ** attempt)
+                kind = "quota exhausted" if ("429" in msg or "RESOURCE_EXHAUSTED" in msg) else "overloaded"
+                if delay > self.max_wait:
+                    raise ApiUnavailable(f"Gemini {kind}: asks to wait {delay:.0f}s (> --max-wait {self.max_wait:.0f}s). "
+                                         f"{msg[:160]}") from e
+                if attempt == self.max_tries - 1:
+                    raise ApiUnavailable(f"Gemini {kind} after {self.max_tries} tries. {msg[:160]}") from e
                 print(f"    (API busy: {msg[:80]}... retrying in {delay:.0f}s)", file=sys.stderr)
                 time.sleep(delay)
 
@@ -757,6 +770,8 @@ def grade(rec: CallRecord, store: DataStore, scenario_row: dict, judge_client=No
     if judge_client is not None and not rec.error:
         try:
             jd = judge(rec, scenario_row, judge_client, judge_model)
+        except ApiUnavailable as e:
+            jd = {"criteria_met": None, "reason": f"judge not run: {e}", "api_unavailable": True}
         except Exception as e:  # noqa: BLE001
             jd = {"criteria_met": None, "reason": f"judge failed: {e}"}
     hard_ok = all(c.ok for c in checks if c.kind in {"hard", "honesty"})
@@ -772,7 +787,11 @@ def write_report(run_dir: Path, results: list[Result], records: dict[str, CallRe
     L = [f"# Scenario harness report", "",
          f"Run {meta['started']} | agent `{meta['model']}` | retailer sim `{meta['sim_model']}` | "
          f"judge `{meta['judge_model'] or 'off'}` | API calls {meta.get('api_calls', '?')}", "",
-         f"**{passed} / {len(results)} passed**", "",
+         f"**{passed} / {len(results)} passed**"
+         + (f" ({len(meta['not_run'])} not run: {', '.join(meta['not_run'])})" if meta.get("not_run") else ""), ""]
+    if meta.get("stopped_because"):
+        L += [f"> Run stopped early: {meta['stopped_because']}", ""]
+    L += [
          "| Scenario | Name | Retailer | Verdict | What failed | Turns | Tools |", "|---|---|---|---|---|---|---|"]
     for r in results:
         failed = [c.name for c in r.checks if not c.ok and c.kind != "warn"]
@@ -817,6 +836,8 @@ def main() -> None:
     ap.add_argument("--no-judge", action="store_true")
     ap.add_argument("--max-turns", type=int, default=MAX_TURNS)
     ap.add_argument("--pace", type=float, default=0.0, help="minimum seconds between API calls (free-tier limits)")
+    ap.add_argument("--max-wait", type=float, default=120.0,
+                    help="longest single wait (s) on a 429/503 before the run stops with a partial report")
     ap.add_argument("-v", "--verbose", action="store_true", help="print each conversation live")
     a = ap.parse_args()
 
@@ -836,28 +857,46 @@ def main() -> None:
         return
 
     from voice_agent import _client
-    client = RetryingClient(_client(), pace=a.pace)
+    client = RetryingClient(_client(), pace=a.pace, max_wait=a.max_wait)
     run_dir = DEFAULT_OUT / "harness" / started.strftime("%Y%m%d-%H%M%S")
     run_dir.mkdir(parents=True, exist_ok=True)
     results, records = [], {}
-    for sid in wanted:
-        setup = setups[sid]
-        store = DataStore(out_dir=run_dir / sid)          # fresh stock + logs for every scenario
-        print(f"\n=== {sid} {rows[sid]['Scenario_Name']} (retailer {setup.retailer_id}) ===")
-        sim = LLMRetailer(store, setup, client, a.sim_model)
-        rec = run_call(store, setup, client, sim, a.model, a.max_turns, a.verbose)
-        res = grade(rec, store, rows[sid], None if a.no_judge else client, a.judge_model)
-        records[sid] = rec
-        results.append(res)
-        fails = [c.name for c in res.checks if not c.ok and c.kind != "warn"]
-        print(f"--> {res.verdict}" + (f": {'; '.join(fails)}" if fails else "")
-              + (f" | judge: {res.judge.get('reason', '')}" if res.judge else ""))
     meta = {"started": started.isoformat(timespec="seconds"), "model": a.model, "sim_model": a.sim_model,
-            "judge_model": None if a.no_judge else a.judge_model, "api_calls": client.calls}
-    report = write_report(run_dir, results, records, meta)
+            "judge_model": None if a.no_judge else a.judge_model}
+    report = run_dir / "report.md"
+
+    def save(not_run: list[str], stopped: str | None = None) -> None:
+        # rewritten after every scenario, so a crash, Ctrl+C or quota stop still leaves a report
+        write_report(run_dir, results, records, {**meta, "api_calls": client.calls, "not_run": not_run,
+                                                 "stopped_because": stopped})
+
+    try:
+        for k, sid in enumerate(wanted):
+            setup = setups[sid]
+            store = DataStore(out_dir=run_dir / sid)          # fresh stock + logs for every scenario
+            print(f"\n=== {sid} {rows[sid]['Scenario_Name']} (retailer {setup.retailer_id}) ===")
+            sim = LLMRetailer(store, setup, client, a.sim_model)
+            rec = run_call(store, setup, client, sim, a.model, a.max_turns, a.verbose)
+            res = grade(rec, store, rows[sid], None if a.no_judge else client, a.judge_model)
+            records[sid] = rec
+            results.append(res)
+            fails = [c.name for c in res.checks if not c.ok and c.kind != "warn"]
+            print(f"--> {res.verdict}" + (f": {'; '.join(fails)}" if fails else "")
+                  + (f" | judge: {res.judge.get('reason', '')}" if res.judge else ""))
+            stop = (rec.error if rec.error and rec.error.startswith("ApiUnavailable") else
+                    res.judge.get("reason") if res.judge and res.judge.get("api_unavailable") else None)
+            save(wanted[k + 1:], stop)
+            if stop:
+                print(f"\nStopping: {stop}\nRe-run later with --only {','.join(wanted[k:])}"
+                      " (or another --model).")
+                break
+    except KeyboardInterrupt:
+        done = {r.scenario_id for r in results}
+        save([w for w in wanted if w not in done], "interrupted (Ctrl+C)")
+        print("\nInterrupted.")
     passed = sum(r.verdict == "PASS" for r in results)
-    print(f"\n{passed}/{len(results)} passed. Report: {report}")
-    sys.exit(0 if passed == len(results) else 1)
+    print(f"\n{passed}/{len(results)} passed ({len(wanted)} requested). Report: {report}")
+    sys.exit(0 if passed == len(wanted) else 1)
 
 
 if __name__ == "__main__":

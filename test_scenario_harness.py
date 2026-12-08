@@ -202,3 +202,38 @@ def test_mostly_english():
     assert _mostly_english("Sure ji, I have noted 8 packs. Shall I confirm the order for you?")
     assert not _mostly_english("Theek hai ji, 8 piece likh liya. Confirm kar doon?")
     assert not _mostly_english("ठीक है जी, आठ पीस")
+
+
+def test_long_quota_wait_stops_instead_of_sleeping(monkeypatch):
+    from scenario_harness import ApiUnavailable
+    slept = []
+    monkeypatch.setattr("scenario_harness.time.sleep", lambda s: slept.append(s))
+
+    class Quota:
+        def __init__(self):
+            self.models = self
+
+        def generate_content(self, **kw):
+            raise RuntimeError("429 RESOURCE_EXHAUSTED {'retryDelay': '40749s'}")
+    with pytest.raises(ApiUnavailable, match="quota exhausted"):
+        RetryingClient(Quota(), max_wait=120).generate_content(model="m", contents=[])
+    assert not any(s > 120 for s in slept)
+
+
+def test_quota_stop_marks_scenario_error_and_report_lists_rest(store, setups, rows, tmp_path):
+    from scenario_harness import ApiUnavailable
+
+    class Quota:
+        def __init__(self):
+            self.models = self
+
+        def generate_content(self, **kw):
+            raise ApiUnavailable("Gemini quota exhausted: asks to wait 40749s")
+    rec = run_call(store, setups["CS01"], Quota(), ScriptedRetailer([]), "fake")
+    res = grade(rec, store, rows["CS01"])
+    assert res.verdict == "ERROR" and rec.error.startswith("ApiUnavailable")
+    p = write_report(tmp_path, [res], {"CS01": rec}, {"started": "x", "model": "m", "sim_model": "m",
+                                                      "judge_model": None, "not_run": ["CS02", "CS03"],
+                                                      "stopped_because": rec.error})
+    text = p.read_text(encoding="utf-8")
+    assert "2 not run: CS02, CS03" in text and "Run stopped early" in text
