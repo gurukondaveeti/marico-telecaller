@@ -86,6 +86,7 @@ def test_cs01_happy_path_writes_oms_json(store, tmp_path):
     assert s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 3, "unit": "pieces", "action": "add"})["ok"]
     summ = s.call_tool("get_cart_summary")
     assert summ["total_value_inr"] == 3 * store.price(sku["SKU_ID"])
+    s.note_user_turn("haan")
     r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     assert r["ok"]
     order = json.loads(open(r["file"]).read())
@@ -173,11 +174,14 @@ def test_cs17_confirm_requires_fresh_readback(store):
     s = session(store)
     sku = in_stock_sku(store, "R002", 10)["SKU_ID"]
     assert s.call_tool("update_cart", {"sku_id": sku, "qty": 4, "action": "add"})["ok"]
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
     s.call_tool("get_cart_summary")
-    s.call_tool("update_cart", {"sku_id": sku, "qty": 6, "action": "update"})  # correction after read-back
+    s.note_user_turn("nahi, 6 kar do")
+    assert s.call_tool("update_cart", {"sku_id": sku, "qty": 6, "action": "update"})["ok"]  # correction
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
     s.call_tool("get_cart_summary")
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
 
 
@@ -192,6 +196,7 @@ def _cancel(s, args):
 
 def test_cancel_cannot_skip_asking_why(store):
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     s.note_user_turn("cancel kar do")
     assert s.call_tool("cancel_order", {})["status"] == "cancel_requested_not_done"
@@ -206,6 +211,7 @@ def test_cancel_cannot_skip_asking_why(store):
 
 def test_changed_mind_keeps_order(store, tmp_path):
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     s.note_user_turn("cancel kar do")
     s.call_tool("cancel_order", {})
@@ -218,6 +224,7 @@ def test_changed_mind_keeps_order(store, tmp_path):
 
 def test_feedback_after_cancel_is_captured(store, tmp_path):
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     r = _cancel(s, {"reason_category": "ENOUGH_STOCK", "details": "maal pada hai"})
     assert "do better" in r["instruction"]                    # agent is told to ask the improvement question
@@ -230,6 +237,7 @@ def test_feedback_after_cancel_is_captured(store, tmp_path):
 def test_unfinished_cancel_completed_at_hang_up(store, tmp_path):
     s, sku = _placed(store)
     before = store.stock("R002", sku["SKU_ID"])
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     s.note_user_turn("yeh order cancel kar do")
     s.call_tool("cancel_order", {})
@@ -267,6 +275,7 @@ def test_cancel_before_confirmation_logs_reason(store, tmp_path):
     r = s.call_tool("cancel_order", {"reason_category": "ENOUGH_STOCK", "details": "abhi maal pada hai",
                                      "improvement_suggestion": "call after 15 days"})
     assert r["ok"] and r["stage"] == "BEFORE_CONFIRMATION" and not s.cart
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "empty_cart"
     log = (tmp_path / "cancellations.jsonl").read_text(encoding="utf-8")
     assert "ENOUGH_STOCK" in log and "15 days" in log
@@ -275,8 +284,10 @@ def test_cancel_before_confirmation_logs_reason(store, tmp_path):
 def test_cancel_after_confirmation_restores_stock(store, tmp_path):
     s, sku = _placed(store)
     before = store.stock("R002", sku["SKU_ID"])
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     assert store.stock("R002", sku["SKU_ID"]) == before - 3
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "order_already_placed"
     r = _cancel(s, {"reason_category": "PRICE_TOO_HIGH", "details": "रेट ज़्यादा है",   # Hindi script must save
                     "improvement_suggestion": "scheme ho to batana"})
@@ -290,14 +301,17 @@ def test_cancel_after_confirmation_restores_stock(store, tmp_path):
 def test_new_order_after_cancelling_a_confirmed_one(store, tmp_path):
     """guru 2026-12-08: confirm 5, then 'cancel that and make it 10'. The fresh order must be possible."""
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     first = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
     r = _cancel(s, {"reason_category": "OTHER", "details": "wants 10 instead of 3"})
     assert r["stage"] == "AFTER_CONFIRMATION" and s.order_id is None and not s.cart
     assert s._order_status() == "CANCELLED"
     s.note_user_turn("10 piece bhej do")
     assert s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 10, "action": "add"})["ok"]
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
     s.call_tool("get_cart_summary")
+    s.note_user_turn("haan")
     second = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     assert second["ok"] and second["order_id"] != first and s.outcome == "ORDER_PLACED"
     assert json.loads((tmp_path / "orders" / (first + ".json")).read_text(encoding="utf-8"))["confirmation_status"] == "CANCELLED"
@@ -506,6 +520,7 @@ def test_change_a_placed_order_in_place(store, tmp_path):
     s, sku = _placed(store)                                   # 3 units in the cart, read back
     sid = sku["SKU_ID"]
     before = store.stock("R002", sid)
+    s.note_user_turn("haan")
     oid = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
     assert store.stock("R002", sid) == before - 3
     s.note_user_turn("isko 5 kar do")
@@ -515,12 +530,14 @@ def test_change_a_placed_order_in_place(store, tmp_path):
     assert s.call_tool("end_call", {})["error"] == "change_not_saved"
     assert s.check_agent_claims("మీ ఆర్డర్ వివరాలు అప్‌డేట్ అయ్యాయి.")   # CALL-5AF6AF49: "updated" while unsaved
     assert s.awaiting_confirmation()                          # update_cart's reply carried the full order
+    s.note_user_turn("haan")
     done = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     assert done["ok"] and done["status"] == "order_updated" and done["order_id"] == oid and done["revision"] == 2
     assert store.stock("R002", sid) == before - 5            # only the extra 2 came out of stock
     order = json.loads((tmp_path / "orders" / (oid + ".json")).read_text(encoding="utf-8"))
     assert order["lines"][0]["qty"] == 5 and order["previous_revisions"][0]["lines"][0]["qty"] == 3
     assert not s.amending and s.outcome == "ORDER_PLACED"
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "order_already_placed"
 
 
@@ -530,6 +547,7 @@ def test_amendment_can_use_units_the_order_already_holds(store):
     sid, stock = sku["SKU_ID"], sku["s"]
     s.call_tool("update_cart", {"sku_id": sid, "qty": stock, "action": "add"})   # take all of it
     s.call_tool("get_cart_summary")
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     assert store.stock("R002", sid) == 0
     s.note_user_turn(f"{stock - 1} kar do")
@@ -540,6 +558,7 @@ def test_amendment_can_use_units_the_order_already_holds(store):
 
 def test_unsaved_change_keeps_the_original_order(store, tmp_path):
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     oid = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
     s.note_user_turn("8 kar do")
     s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 8, "action": "update"})
@@ -551,6 +570,7 @@ def test_unsaved_change_keeps_the_original_order(store, tmp_path):
 
 def test_end_call_only_when_nothing_is_open(store):
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     s.note_user_turn("cancel kar do")
     s.call_tool("cancel_order", {})
@@ -566,6 +586,7 @@ def test_end_call_only_when_nothing_is_open(store):
 def test_invented_improvement_is_dropped_and_call_waits_for_feedback(store, tmp_path):
     """CALL-9375158E: she completed the cancel in the reason turn with a made-up suggestion and said goodbye."""
     s, sku = _placed(store)
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     s.note_user_turn("Order cancel chesey")
     s.call_tool("cancel_order", {})
@@ -582,7 +603,48 @@ def test_invented_improvement_is_dropped_and_call_waits_for_feedback(store, tmp_
 def test_question_then_end_call_reopens_the_call(store):
     s = session(store)
     s.outcome = "CALLBACK_SCHEDULED"
+    s.note_user_turn("sare, inkemi ledu")
     assert s.call_tool("end_call", {})["ok"] and s.ended
     assert s.reopen_if_question("Malli eppudu call cheyyamantaru?") and not s.ended
+    s.note_agent_text("Malli eppudu call cheyyamantaru?")
+    assert s.call_tool("end_call", {})["error"] == "question_unanswered"   # she must wait for the answer
+    s.note_user_turn("repu saayantram")
     assert s.call_tool("end_call", {})["ok"]
     assert s.reopen_if_question("Dhanyavadalu, malli kaluddam.") is None and s.ended
+
+
+def test_priya_cannot_say_yes_for_the_retailer(store, tmp_path):
+    """Live CALL-1C55F6B1: after 'No, I ordered 50 only' she updated the cart, read it back, said 'yes, confirm'
+    in her own voice and placed the order with the retailer silent."""
+    s = session(store)
+    sku = in_stock_sku(store, "R002", 60)["SKU_ID"]
+    s.note_user_turn("150 packets")
+    s.call_tool("update_cart", {"sku_id": sku, "qty": 150, "action": "add"})
+    s.note_user_turn("No, I ordered 50 packets only")
+    assert s.call_tool("update_cart", {"sku_id": sku, "qty": 50, "action": "update"})["ok"]
+    s.call_tool("get_cart_summary")
+    r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})     # nobody answered the read-back
+    assert r["error"] == "retailer_has_not_answered" and "NOT PLACED" in r["NOT_DONE"] and not s.order_id
+    s.note_user_turn("nahi, ruko")                                               # a no is not a yes
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "retailer_did_not_say_yes"
+    s.call_tool("get_cart_summary")
+    s.note_user_turn("Yes, confirm it")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+
+
+def test_end_call_needs_the_retailer_after_the_order(store):
+    s, sku = _placed(store)
+    s.note_user_turn("haan")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    assert s.call_tool("end_call", {})["error"] == "retailer_not_asked"           # same turn as the order
+    s.note_agent_text("Inkemaina kavala, leka call cut cheyyana?")
+    assert s.call_tool("end_call", {})["error"] in {"retailer_not_asked", "question_unanswered"}
+    s.note_user_turn("Ledu, chalu")
+    assert s.call_tool("end_call", {"reason": "retailer said that's all"})["ok"]
+
+
+def test_retailer_goodbye_ends_at_once(store):
+    s, sku = _placed(store)
+    s.note_user_turn("haan, confirm karo, bye")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    assert s.call_tool("end_call", {"reason": "retailer said bye"})["ok"]

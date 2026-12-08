@@ -25,7 +25,8 @@ import sys
 from datetime import datetime
 from typing import Callable
 
-from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, asks_for_human, clear_yes, detect_script_language
+from data_engine import (TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, asks_for_human, clear_yes,
+                         detect_script_language, ends_with_question)
 
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
@@ -169,6 +170,9 @@ HARD RULES
 - Never mention your internal steps: no "cart", "system", "verify", "tool", "account details" or "check kar rahi
   hoon" talk. Say you have noted it only AFTER update_cart returns ok.
 - When you ask for two minutes, stop and wait for the answer. Do not add anything else in that turn.
+- You speak ONLY as Priya. Never say the retailer's part ("yes, confirm it", "haan", "avunu") and never assume
+  their answer. After any question, stop talking and wait until they actually reply. If no reply comes, stay
+  silent; the system tells you what to do.
 
 CANCELLATION (they say cancel / don't want the order / leave it, before OR after confirming)
 1. Call cancel_order right away. It only registers the request: the order stays ACTIVE.
@@ -435,9 +439,19 @@ def hangup_delay(session: CallSession, said: str) -> float | None:
     text = (said or "").strip()
     if not text:
         return None
-    if text.rstrip(" .!\"'\u0964").endswith(("?", "\uff1f")):
-        return QUIET_AFTER_QUESTION_S
+    if ends_with_question(text) or not session.retailer_spoke_since(session.outcome_turn):
+        return QUIET_AFTER_QUESTION_S  # still waiting for the retailer: only a long silence ends the call
     return HANGUP_AFTER_S
+
+
+WAIT_NOTE = ("[System check: you have asked the retailer and they have not answered yet. Say nothing more now and "
+             "never answer for them. Wait silently for the retailer to speak.]")
+
+
+def talking_alone(unanswered_questions: int) -> bool:
+    """Priya ended two turns in a row on a question with no retailer speech in between: she is about to answer
+    herself (seen live: she voiced the retailer's 'yes, confirm it')."""
+    return unanswered_questions >= 2
 
 
 def should_arm_hangup(session: CallSession, said: str) -> bool:
@@ -616,6 +630,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 counted = False  # one retailer turn per utterance
                 lang_noted = False  # at most one language note per retailer turn
                 human_noted = confirm_noted = False
+                unanswered = 0  # Priya's turns ending on a question since the retailer last spoke
                 while True:
                     async for msg in live.receive():
                         sc = msg.server_content
@@ -626,6 +641,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             if sc.input_transcription and sc.input_transcription.text:
                                 user_buf.append(sc.input_transcription.text)
                                 hangup_at[0] = None
+                                unanswered = 0
                                 if not counted:
                                     session.note_user_turn()
                                     counted = True
@@ -673,6 +689,12 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                         turns=types.Content(role="user", parts=[types.Part(text=fix)]),
                                         turn_complete=True)
                                     continue
+                                unanswered = unanswered + 1 if ends_with_question(said) else unanswered
+                                if talking_alone(unanswered):
+                                    on_event("correction", {"note": WAIT_NOTE})
+                                    await live.send_client_content(
+                                        turns=types.Content(role="user", parts=[types.Part(text=WAIT_NOTE)]),
+                                        turn_complete=False)
                                 if (ln := hindi_leak_note(session, said)):
                                     on_event("correction", {"note": ln})
                                     await live.send_client_content(

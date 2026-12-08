@@ -437,6 +437,9 @@ class CallSession:
     amending: bool = False  # the retailer is changing a placed order; changes are saved only on re-confirmation
     end_reason: str | None = None  # set by end_call
     language_nudges: int = 0  # times the runtime told her to drop Hindi words
+    readback_turn: int = -1   # retailer turn during which the latest cart was read back; the yes must come after it
+    outcome_turn: int = -1    # retailer turn during which the current outcome was reached
+    question_turn: int = -1   # retailer turn after which Priya last ended on a question
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
@@ -469,10 +472,13 @@ class CallSession:
         elif self.ended and name not in {"get_cart_summary"}:
             res = {"ok": False, "error": "call_ended", "message": "This call is already closed."}
         else:
+            before = self.outcome
             try:
                 res = fn(**args)
             except TypeError as e:
                 res = {"ok": False, "error": "bad_arguments", "message": str(e)}
+            if self.outcome and self.outcome != before and name != "end_call":
+                self.outcome_turn = self.user_turns
         if not res.get("ok"):
             # Spell it out: models tend to narrate the intended outcome even when the tool refused.
             res["NOT_DONE"] = NOT_DONE_NOTES.get(name, NOT_DONE_NOTES["_default"])
@@ -516,6 +522,11 @@ class CallSession:
     def note_agent_text(self, text: str) -> None:
         if text.strip():
             self.agent_texts.append((self.user_turns, text.strip()))
+            if ends_with_question(text):
+                self.question_turn = self.user_turns
+
+    def retailer_spoke_since(self, turn: int) -> bool:
+        return self.user_turns > turn and bool(self._retailer_words_since(turn))
 
     def observe_language(self, text: str) -> str | None:
         """Update the call language from what the retailer said. Returns the new language if it changed."""
@@ -761,6 +772,7 @@ class CallSession:
         if not self.amending:
             return {"order_status": "PLACED_ACTIVE", "note": "The cart matches the placed order again; nothing to save."}
         self.summary_version = self.cart_version  # this reply carries the full updated order: it IS the read-back
+        self.readback_turn = self.user_turns
         c = self._cart_lines()
         return {"order_status": "PLACED_CHANGE_NOT_SAVED", "updated_order_total_inr": c["total_value_inr"],
                 "instruction": f"NOT SAVED YET. This changes placed order {self.order_id}. Read back the full updated "
@@ -783,6 +795,7 @@ class CallSession:
         if not c["lines"]:
             return {"ok": True, **c, "message": "Cart is empty."}
         self.summary_version = self.cart_version
+        self.readback_turn = self.user_turns
         return {"ok": True, **c, "instruction": "Read back EVERY line (product, pack size, quantity) and the total, "
                                                 "then ask for an explicit yes. If they correct anything, update the "
                                                 "cart and read back again."}
@@ -807,6 +820,17 @@ class CallSession:
         if not retailer_said_yes:
             return {"ok": False, "error": "no_explicit_confirmation",
                     "message": "Do not place the order without a clear yes from the retailer."}
+        # The yes must be the RETAILER's, spoken after the read-back. Seen live: the model read back, then voiced
+        # "yes, confirm it" itself and placed the order with the retailer silent.
+        answer = self._retailer_words_since(self.readback_turn)
+        if not self.retailer_spoke_since(self.readback_turn):
+            return {"ok": False, "error": "retailer_has_not_answered",
+                    "message": "The retailer has not said anything since you read the order back. Ask once whether "
+                               "to confirm, then STOP and wait silently for their answer. Never answer for them."}
+        if not clear_yes(answer) and any(t in _NO for t in _qty_tokens(answer)):
+            return {"ok": False, "error": "retailer_did_not_say_yes", "retailer_said": answer[:200],
+                    "message": "What the retailer said after the read-back is not a yes. Ask what they want to "
+                               "change, update the cart, read back again and wait for a clear yes."}
         for sku, q in self.cart.items():  # stock may have moved since the line was added
             st = self.store.stock(self.retailer_id, sku) + self._reserved(sku)
             if q > st:
@@ -874,6 +898,15 @@ class CallSession:
             return {"ok": False, "error": "feedback_question_open",
                     "message": "You asked what Marico could do better and the retailer has not answered yet. Wait "
                                "for their answer before ending the call."}
+        latest = self.user_texts[-1][1] if self.user_texts else ""
+        if not says_goodbye(latest):
+            if self.outcome and not self.retailer_spoke_since(self.outcome_turn):
+                return {"ok": False, "error": "retailer_not_asked",
+                        "message": "The retailer has not spoken since the outcome. Ask if they need anything else "
+                                   "or whether you may end the call, then STOP and wait for their answer."}
+            if self.question_turn >= 0 and not self.retailer_spoke_since(self.question_turn):
+                return {"ok": False, "error": "question_unanswered",
+                        "message": "You asked the retailer a question and they have not answered. Wait for them."}
         self.end_reason = reason or "retailer agreed to end"
         if not self.outcome:
             self.outcome = "NO_ORDER" if not self.cart else "ABANDONED_WITH_CART"
@@ -891,8 +924,7 @@ class CallSession:
         import re
         if not (self.ended and self.end_reason) or self._logged:
             return None
-        text = re.sub(r"[\s.!\"'\u0964]+$", "", said or "")
-        if not text.endswith(("?", "\uff1f")):
+        if not ends_with_question(said):
             return None
         self.ended, self.end_reason = False, None
         return ("[System check: you asked the retailer a question and tried to end the call in the same turn. The call "
@@ -1225,7 +1257,8 @@ _VAGUE = {"thoda", "thodi", "thode", "zyada", "jyada", "jada", "kam", "kuch", "f
           "थोड़ा", "थोड़ी", "ज़्यादा", "ज्यादा", "कम", "कुछ", "लगभग", "జాస్తి", "కొంచెం", "ఎక్కువ", "తక్కువ"}
 _YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "ok", "okay", "yes", "yeah",
         "bilkul", "done", "pakka", "avunu", "sare", "sari", "houdu", "aama", "seri", "हाँ", "हां", "ठीक", "जी",
-        "అవును", "సరే", "ಹೌದು", "ಸರಿ", "சரி", "ஆமா", "হয়"}
+        "అవును", "సరే", "ಹೌದು", "ಸರಿ", "சரி", "ஆமா", "হয়", "aamam", "ஆமாம்", "ஆம்", "హా", "হ্যাঁ", "હા",
+        "ହଁ", "ശരി", "അതെ"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই"}
 
 
@@ -1292,6 +1325,21 @@ def garbled_speech(text: str) -> bool:
     low = (text or "").lower()
     return bool(re.search(r"[\[<(]\s*(inaudible|unclear|static|noise|crosstalk|garbled|unintelligible)", low)) or \
         any(p in low for p in _GARBLED_PHRASES)
+
+
+def ends_with_question(text: str) -> bool:
+    import re
+    return re.sub(r"[\s.!\"'\u0964]+$", "", text or "").endswith(("?", "\uff1f"))
+
+
+_BYE = ("bye", "goodbye", "alvida", "rakhta hoon", "rakhti hoon", "rakh do", "rakh dijiye", "phone rakho", "cut kar",
+        "call cut", "cut the call", "end the call", "busy hoon", "baad mein baat", "ఉంటాను", "బై", "ఫోన్ పెట్టేయ్",
+        "बाय", "रखता हूँ", "रखता हूं", "फोन रखो", "போன் வைக்கிறேன்", "ಫೋನ್ ಇಡುತ್ತೇನೆ")
+
+
+def says_goodbye(text: str) -> bool:
+    low = (text or "").lower()
+    return any(p in low for p in _BYE)
 
 
 def clear_yes(text: str) -> bool:

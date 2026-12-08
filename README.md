@@ -41,7 +41,7 @@ Outputs: `outputs/orders/*.json` (OMS), `callbacks`, `escalations`, `insights`, 
 - Unit gate (CS07): box, case and peti are never converted; litres only for litre packs; dozen = 12.
 - Change of quantity is an update, not an add, so 10 then 15 means 15 (CS04).
 - Cross-sell revealed only after the first cart line, offered once.
-- Confirm needs a read-back of the latest cart and an explicit yes (CS17).
+- Confirm needs a read-back of the latest cart and an explicit yes (CS17), and the yes must be the retailer's own words spoken after the read-back: a "yes" the model says itself is refused. end_call needs the retailer to have spoken after the outcome (or said goodbye).
 - Second unclear input escalates to a human callback (CS18). DNC is persisted immediately (CS16).
 - Cancellation is two-step and server-owned: the agent must ask why and how to improve; an open request is completed and flagged at hang-up.
 - A placed order can be changed in place (only the lines the retailer mentions), then read back and re-confirmed as the same order with a revision number; the call ends through end_call once the retailer says that is all.

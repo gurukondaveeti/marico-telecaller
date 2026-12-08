@@ -114,6 +114,7 @@ def test_blocked_confirm_says_not_placed(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
     s.call_tool("verify_retailer_identity", {"is_verified": True})
     s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    s.note_user_turn("haan")
     r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})   # no read-back yet
     assert r["error"] == "readback_required" and "NOT PLACED" in r["NOT_DONE"]
 
@@ -141,6 +142,7 @@ def test_true_confirmation_is_not_flagged(tmp_path):
     s.call_tool("verify_retailer_identity", {"is_verified": True})
     s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
     s.call_tool("get_cart_summary")
+    s.note_user_turn("haan")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     assert s.check_agent_claims("Aapka order confirm ho gaya hai!") is None
 
@@ -215,6 +217,7 @@ def test_hangup_waits_for_questions_and_open_cancels(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
     assert not should_arm_hangup(s, "Dhanyavaad!")                       # no outcome yet
     s.outcome = "ORDER_PLACED"
+    s.note_user_turn("nahi, bas itna hi")                                # retailer answered after the order
     assert should_arm_hangup(s, "Order ho gaya. Dhanyavaad, aapka din shubh ho.")
     assert not should_arm_hangup(s, "May I just ask why you'd like to adjust the quantity?")  # CALL-3CF4E1DA
     assert not should_arm_hangup(s, "కారణం చెప్పగలరా?")
@@ -232,6 +235,7 @@ def test_hangup_fallback_after_anything_else_question(tmp_path):
     from voice_agent import HANGUP_AFTER_S, QUIET_AFTER_QUESTION_S, hangup_delay
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
     s.outcome = "ORDER_PLACED"
+    s.note_user_turn("haan, theek hai")
     assert hangup_delay(s, "Aur kuch chahiye? Nahi to main call rakh doon?") == QUIET_AFTER_QUESTION_S
     assert hangup_delay(s, "Dhanyavaad ji, namaste.") == HANGUP_AFTER_S
     s.amending = True
@@ -264,6 +268,7 @@ def test_yes_to_an_unsaved_change_nudges_the_save(tmp_path):
     s.call_tool("get_cart_summary")
     assert "confirm_and_submit_order" in confirm_note(s, "haan theek hai")
     assert confirm_note(s, "nahi, ek aur add karo") is None
+    s.note_user_turn("haan")
     s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     assert confirm_note(s, "haan") is None                      # nothing left to save
     s.note_user_turn("2 kar do")
@@ -291,3 +296,28 @@ def test_prompt_quotes_no_hindi_phrases_as_lines_to_say(tmp_path):
     for phrase in ("Kya main yeh order confirm kar doon", "Aur kuch chahiye", "Aage ke liye", "Bilkul ji",
                    "Pichhli baar 500"):
         assert phrase not in p
+
+
+def test_silence_after_the_order_waits_for_the_retailer(tmp_path):
+    """Live CALL-1C55F6B1: the order was placed in the same turn as the retailer's correction (no yes from them),
+    and the 15 s silence timer then cut the call. With no retailer words since the outcome, only a long silence
+    may end it."""
+    from voice_agent import QUIET_AFTER_QUESTION_S, HANGUP_AFTER_S, hangup_delay
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.verified = True
+    sku = s.brief["gated"]["recommendations"][0]["sku_id"]
+    s.call_tool("update_cart", {"sku_id": sku, "qty": 1, "action": "add"})
+    s.call_tool("get_cart_summary")
+    s.note_user_turn("haan")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    assert hangup_delay(s, "Selavu andi, manchi roju!") == QUIET_AFTER_QUESTION_S
+    s.note_user_turn("chalu, bye")
+    assert hangup_delay(s, "Selavu andi, manchi roju!") == HANGUP_AFTER_S
+
+
+def test_talking_alone_and_speaking_only_as_priya(tmp_path):
+    from voice_agent import talking_alone, WAIT_NOTE
+    assert not talking_alone(1) and talking_alone(2)
+    assert "never answer for them" in WAIT_NOTE
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
+    assert "Never say the retailer's part" in p
