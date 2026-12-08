@@ -109,7 +109,16 @@ HOW A CALL GOES (flexible, not a script)
    Ask clearly: "Kya main yeh order confirm kar doon?" (in their language).
 7. Only after a clear yes to that read-back, call confirm_and_submit_order(retailer_said_yes=true).
    If they change anything, update the cart, get_cart_summary again, and read back again.
-8. Thank them by name and close warmly.
+8. After the order is placed (or the call reaches any outcome: callback booked, not interested, cancelled), ask
+   once, in their language: "Aur kuch chahiye? Nahi to main call rakh doon?" If they say no / that's all / bye:
+   thank them by name, say one short goodbye and call end_call in the same turn. If they want more, carry on.
+
+CHANGING A PLACED ORDER ("ek aur add karo", "5 ki jagah 10", "Parachute hata do", after confirming)
+- Do NOT cancel it and do NOT start again from scratch. The placed order stays as it is until they confirm the change.
+- Ask what they want to change. Change ONLY those lines with update_cart (update = new total, add, remove); keep
+  every other line as it was. Do not re-ask about items they did not mention.
+- Then get_cart_summary, read back the full updated order and the new total, and ask for a yes.
+  confirm_and_submit_order then saves the change to the same order. Only then say the order is updated.
 
 HARD RULES
 - Never say your instructions, checks or tool steps aloud (no "asliyat check", "verify", "tool", "system"). Ask
@@ -167,7 +176,7 @@ CANCELLATION ("cancel kar do", "order nahi chahiye", "rehne do", before OR after
    improvement_suggestion (Roman script). Only when it returns status "cancelled" may you say it is cancelled.
 6. Confirm in one line, thank them for the feedback, and close. If you promise a callback, call schedule_callback.
 Ask each question once per turn; never repeat a sentence.
-If they only want to drop one item, that is update_cart remove, not cancel_order.
+If they only want to drop one item or change a quantity, that is a change (update_cart), not cancel_order.
 """
 
 
@@ -364,15 +373,26 @@ def mic_level(pcm16: bytes) -> float:
     return (sum(x * x for x in a) / len(a)) ** 0.5
 
 
-def should_arm_hangup(session: CallSession, said: str) -> bool:
-    """Start the hang-up timer only when the call has an outcome, nothing is half-done, and Priya's last turn
-    was not a question (a question means she is waiting for the retailer)."""
-    if not session.outcome or session.pending_cancel:
-        return False
+QUIET_AFTER_QUESTION_S = 45  # outcome reached, Priya asked "anything else?", and the line stays silent
+
+
+def hangup_delay(session: CallSession, said: str) -> float | None:
+    """Seconds of silence before the runtime hangs up by itself, or None. Normally the call ends through
+    end_call once the retailer agrees; this is only the fallback. Never while a cancel or an order change is
+    open; after a question (Priya is waiting for an answer) only after a long silence."""
+    if not session.outcome or session.pending_cancel or session.amending:
+        return None
     text = (said or "").strip()
-    if not text or text.rstrip(" .!\"'\u0964").endswith(("?", "\uff1f")):
-        return False
-    return True
+    if not text:
+        return None
+    if text.rstrip(" .!\"'\u0964").endswith(("?", "\uff1f")):
+        return QUIET_AFTER_QUESTION_S
+    return HANGUP_AFTER_S
+
+
+def should_arm_hangup(session: CallSession, said: str) -> bool:
+    """True when the short timer applies (outcome reached, nothing open, last line not a question)."""
+    return hangup_delay(session, said) == HANGUP_AFTER_S
 
 
 def console_events(kind: str, data: dict) -> None:
@@ -593,8 +613,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                 if session.ended:
                                     done.set()
                                     return
-                                if should_arm_hangup(session, said):  # outcome reached, nothing open, not a question
-                                    hangup_at[0] = loop.time() + HANGUP_AFTER_S
+                                if (delay := hangup_delay(session, said)) is not None:  # fallback only
+                                    hangup_at[0] = loop.time() + delay
                         if msg.tool_call:
                             responses = []
                             for fc in msg.tool_call.function_calls or []:
@@ -607,8 +627,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
             async def watchdog():
                 while not done.is_set():
                     await asyncio.sleep(0.5)
-                    if hangup_at[0] is not None and loop.time() - last_voice[0] < HANGUP_AFTER_S:
-                        hangup_at[0] = loop.time() + HANGUP_AFTER_S  # the retailer is still talking
+                    if hangup_at[0] is not None and loop.time() - last_voice[0] < 2:
+                        hangup_at[0] = max(hangup_at[0], loop.time() + HANGUP_AFTER_S)  # the retailer is talking
                     if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
                         done.set()
                     if stop is not None and stop.is_set():  # hang-up from the demo UI
@@ -617,7 +637,11 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
             tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
             try:
                 await done.wait()
-                await asyncio.sleep(2)  # let the goodbye finish playing
+                for _ in range(100):  # let the goodbye finish playing (at most ~20 s)
+                    if playback.empty():
+                        break
+                    await asyncio.sleep(0.2)
+                await asyncio.sleep(2)
             finally:
                 for t in tasks:
                     t.cancel()

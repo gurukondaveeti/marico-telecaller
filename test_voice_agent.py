@@ -226,3 +226,18 @@ def test_mic_level_separates_silence_from_speech():
     from voice_agent import VOICE_LEVEL, mic_level
     assert mic_level(b"\x00\x00" * 1600) < VOICE_LEVEL
     assert mic_level((4000).to_bytes(2, "little", signed=True) * 1600) > VOICE_LEVEL
+
+
+def test_hangup_fallback_after_anything_else_question(tmp_path):
+    from voice_agent import HANGUP_AFTER_S, QUIET_AFTER_QUESTION_S, hangup_delay
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.outcome = "ORDER_PLACED"
+    assert hangup_delay(s, "Aur kuch chahiye? Nahi to main call rakh doon?") == QUIET_AFTER_QUESTION_S
+    assert hangup_delay(s, "Dhanyavaad ji, namaste.") == HANGUP_AFTER_S
+    s.amending = True
+    assert hangup_delay(s, "Dhanyavaad ji.") is None                       # order change not confirmed yet
+
+
+def test_prompt_has_end_call_and_in_place_change(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
+    assert "end_call" in p and "CHANGING A PLACED ORDER" in p and "Do NOT cancel it" in p

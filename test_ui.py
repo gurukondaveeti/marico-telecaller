@@ -112,3 +112,20 @@ def test_broken_output_files_do_not_break_the_page(tmp_path):
     k = c.get("/api/kpis")
     assert k.status_code == 200 and k.json()["calls"] == 1 and k.json()["orders"] == 0
     assert c.get("/api/outputs").status_code == 200
+
+
+def test_priya_can_end_a_text_call(tmp_path):
+    script = [
+        _resp(types.Part(text="Namaste! Main Marico se Priya bol rahi hoon. Kya Modern Kirana Store se baat ho rahi hai?")),
+        _resp(fc("verify_retailer_identity", is_verified=True)),
+        _resp(types.Part(text="Dhanyavaad ji. Do minute hai?")),
+        _resp(fc("end_call", reason="retailer is busy and said bye")),
+        _resp(types.Part(text="Theek hai ji, namaste!")),
+    ]
+    c = _app(tmp_path, script)
+    c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
+    c.post("/api/call/say", json={"text": "Haan main hi hoon"})
+    assert "namaste" in c.post("/api/call/say", json={"text": "Nahi abhi kuch nahi, bye"}).json()["reply"]
+    ev = c.get("/api/events").json()
+    assert ev["events"][-1]["kind"] == "call_ended" and not ev["state"]["active"]
+    assert c.post("/api/call/say", json={"text": "hello?"}).status_code == 409

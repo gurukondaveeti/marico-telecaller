@@ -96,7 +96,7 @@ class Console:
                 "verified": s.verified, "cart": cart, "outcome": s.outcome, "order_id": s.order_id,
                 "order_status": (order or {}).get("confirmation_status") or
                                 ("CANCELLED" if getattr(s, "cancelled_orders", None) and not cart["lines"] else None),
-                "order": order, "unclear_count": s.unclear_count,
+                "order": order, "unclear_count": s.unclear_count, "amending": bool(getattr(s, "amending", False)),
                 "claim_corrections": len(getattr(s, "claim_corrections", []) or []),
                 "language_switches": s.language_switches}
 
@@ -130,7 +130,10 @@ class Console:
             raise HTTPException(409, "No text call in progress.")
         self.emit("user_transcript", {"text": text})
         with self.lock:
-            return self.agent.respond(text)
+            reply = self.agent.respond(text)
+        if self.session.ended:  # Priya ended the call (end_call) or a DNC request closed it
+            self.emit("call_ended", self.session.close())
+        return reply
 
     def hangup(self) -> dict:
         if self.session is None:
@@ -359,7 +362,7 @@ function renderState(s){state=s||{active:false};buttons();if(!s||s.call_id===und
  $("callinfo").textContent=`· ${s.retailer_name} · ${s.mode} · language ${s.language}${s.verified?" · verified":""}${s.active?"":" · ended"}`;
  const lines=(s.cart&&s.cart.lines)||[];const od=s.order&&s.order.lines?s.order:null;const show=lines.length?lines:(od?od.lines:[]);
  $("cart").innerHTML=show.length?`<table><tr><th>Item</th><th class="r">Qty</th><th class="r">Billing</th><th class="r">Value</th></tr>${show.map(l=>`<tr><td>${esc(l.product)}</td><td class="r">${l.qty}</td><td class="r">${inr(l.unit_price_inr)}</td><td class="r">${inr(l.line_value_inr)}</td></tr>`).join("")}</table><div class="total"><span>Total (distributor billing price)</span><span>${inr(lines.length?s.cart.total_value_inr:od.total_value_inr)}</span></div>`:'<div class="empty">Empty.</div>';
- const st=s.order_status==="CANCELLED"?'<span class="pill bad">order cancelled</span>':s.order_id?`<span class="pill ok">order placed ${esc(s.order_id)}</span>`:lines.length?'<span class="pill warn">not confirmed</span>':"";
+ const st=s.order_status==="CANCELLED"?'<span class="pill bad">order cancelled</span>':s.amending?`<span class="pill warn">change to ${esc(s.order_id)} not confirmed</span>`:s.order_id?`<span class="pill ok">order placed ${esc(s.order_id)}${s.order&&s.order.revision>1?" (rev "+s.order.revision+")":""}</span>`:lines.length?'<span class="pill warn">not confirmed</span>':"";
  $("ostatus").innerHTML=st+(s.outcome?` <span class="pill">${esc(s.outcome)}</span>`:"")}
 async function poll(){try{const r=await api("/api/events?after="+after);for(const e of r.events){after=e.seq;const d=e.data||{};
   if(e.kind==="agent_transcript"&&d.text)addMsg("agent",d.text);

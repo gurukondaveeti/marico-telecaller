@@ -434,6 +434,8 @@ class CallSession:
     order_id: str | None = None
     placed_order: dict | None = None
     cancelled_orders: list = field(default_factory=list)  # orders placed then cancelled in this call
+    amending: bool = False  # the retailer is changing a placed order; changes are saved only on re-confirmation
+    end_reason: str | None = None  # set by end_call
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
@@ -482,7 +484,10 @@ class CallSession:
         cancelled while the tools say otherwise, return a correction note to send to the model at once."""
         claims = agent_claims(text)
         note = None
-        if "confirmed" in claims and not (self.order_id and self.outcome == "ORDER_PLACED"):
+        if "confirmed" in claims and self.amending:
+            note = ("[System check: the CHANGE to the order is NOT saved yet. You just said it is confirmed. Correct "
+                    "yourself in the retailer's language: read back the updated order and ask for their yes.]")
+        elif "confirmed" in claims and not (self.order_id and self.outcome == "ORDER_PLACED"):
             if self.cancelled_orders and not self.order_id and self.outcome in CANCELLED_OUTCOMES:
                 note = ("[System check: the order was CANCELLED, but you just said it is confirmed. Correct yourself "
                         "now in the retailer's language: the order is cancelled.]")
@@ -659,10 +664,6 @@ class CallSession:
         """add / update / remove. Unit gate (CS07), stock cap (CS03/CS13), quantity change (CS04)."""
         if (e := self._need_verified()):
             return e
-        if self.order_id:
-            return {"ok": False, "error": "order_already_placed",
-                    "message": "The order is already placed. If the retailer wants changes, ask whether to cancel it "
-                               "(cancel_order) and take a fresh order."}
         sku_id = str(sku_id).strip().upper()
         p = self.store.product(sku_id)
         if not p:
@@ -672,7 +673,8 @@ class CallSession:
             if sku_id in self.cart:
                 del self.cart[sku_id]
                 self.cart_version += 1
-            return {"ok": True, "cart": self._cart_lines()}
+                self._mark_amending()
+            return {"ok": True, "cart": self._cart_lines(), **self._amend_note()}
         if action not in {"add", "update"}:
             return {"ok": False, "error": "bad_action", "message": "action must be add, update or remove"}
 
@@ -714,8 +716,8 @@ class CallSession:
         if n < moq:
             return {"ok": False, "error": "below_moq", "moq": moq, "message": f"Minimum order is {moq} units."}
 
-        # ---- stock cap (mapped distributor) ----
-        stock = self.store.stock(self.retailer_id, sku_id)
+        # ---- stock cap (mapped distributor; units this call's placed order already holds count as available) ----
+        stock = self.store.stock(self.retailer_id, sku_id) + self._reserved(sku_id)
         if stock <= 0:
             return {"ok": False, "error": "out_of_stock", "available_stock": 0,
                     "alternatives": self._alternatives(sku_id),
@@ -729,7 +731,8 @@ class CallSession:
         self.cart[sku_id] = n
         self.unclear_qty_streak = 0
         self.cart_version += 1
-        res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines()}
+        self._mark_amending()
+        res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines(), **self._amend_note()}
         # Cross-sell is revealed only once the core order has started, and only once.
         if (not self.cross_sell_offered and self._cross_sell and self._cross_sell["sku_id"] not in self.cart):
             self.cross_sell_offered = True
@@ -737,6 +740,30 @@ class CallSession:
                                       "After the retailer finishes their core items, make ONE short, contextual "
                                       "suggestion. Accept a no immediately."}
         return res
+
+    def _reserved(self, sku_id: str) -> int:
+        """Units of this SKU already taken out of stock by this call's placed (active) order."""
+        if not (self.order_id and self.placed_order):
+            return 0
+        return sum(int(l["qty"]) for l in self.placed_order["lines"] if l["sku_id"] == sku_id)
+
+    def _placed_qty(self) -> dict[str, int]:
+        return {l["sku_id"]: int(l["qty"]) for l in (self.placed_order or {}).get("lines", [])}
+
+    def _mark_amending(self) -> None:
+        if self.order_id:
+            self.amending = dict(self.cart) != self._placed_qty()
+
+    def _amend_note(self) -> dict:
+        if not self.order_id:
+            return {}
+        if not self.amending:
+            return {"order_status": "PLACED_ACTIVE", "note": "The cart matches the placed order again; nothing to save."}
+        return {"order_status": "PLACED_CHANGE_NOT_SAVED",
+                "instruction": f"This changes placed order {self.order_id}. Ask if anything else should change, then "
+                               "call get_cart_summary, read back the full updated order and get a yes; "
+                               "confirm_and_submit_order then saves the change to the same order. Until then the "
+                               "original order stands."}
 
     def _cart_lines(self) -> dict:
         lines = [self._line(s, q) for s, q in self.cart.items()]
@@ -758,11 +785,14 @@ class CallSession:
         """Hard confirm gate: verified, non-empty, latest cart read back, explicit yes, stock re-checked."""
         if (e := self._need_verified()):
             return e
-        if self.order_id:
+        if self.order_id and not self.amending:
             return {"ok": False, "error": "order_already_placed", "order_id": self.order_id,
-                    "message": "This order is already placed. Do not place it twice."}
+                    "message": "This order is already placed. Do not place it twice. If the retailer wants a change, "
+                               "update only the lines they mention (update_cart), then read back and confirm again."}
         if not self.cart:
-            return {"ok": False, "error": "empty_cart", "message": "Nothing to confirm."}
+            return {"ok": False, "error": "empty_cart",
+                    "message": "Nothing to confirm." + (" If they want nothing at all, that is cancel_order."
+                                                        if self.order_id else "")}
         if self.summary_version != self.cart_version:
             return {"ok": False, "error": "readback_required",
                     "message": "The cart changed after the last read-back (or was never read back). Call "
@@ -771,10 +801,12 @@ class CallSession:
             return {"ok": False, "error": "no_explicit_confirmation",
                     "message": "Do not place the order without a clear yes from the retailer."}
         for sku, q in self.cart.items():  # stock may have moved since the line was added
-            st = self.store.stock(self.retailer_id, sku)
+            st = self.store.stock(self.retailer_id, sku) + self._reserved(sku)
             if q > st:
                 return {"ok": False, "error": "stock_changed", "sku_id": sku, "available_stock": st,
                         "message": "Stock changed since this line was added. Tell the retailer and revise."}
+        if self.order_id:  # amendment of the order placed earlier in this call
+            return self._save_amendment()
         r = self.store.retailer(self.retailer_id)
         c = self._cart_lines()
         self.order_id = "ORD-" + datetime.now().strftime("%Y%m%d") + "-" + uuid.uuid4().hex[:6].upper()
@@ -795,6 +827,47 @@ class CallSession:
         self.outcome = "ORDER_PLACED"  # call stays open: the retailer can still cancel before hanging up
         return {"ok": True, "order_id": self.order_id, "total_value_inr": c["total_value_inr"],
                 "file": str(path), "instruction": "Thank the retailer and close."}
+
+    def _save_amendment(self) -> dict:
+        """Re-confirmation of a changed placed order: same order_id, stock moved by the difference only."""
+        old = self._placed_qty()
+        c = self._cart_lines()
+        for sku in set(old) | set(self.cart):
+            delta = self.cart.get(sku, 0) - old.get(sku, 0)
+            if delta:
+                self.store.decrement_stock(self.retailer_id, sku, delta)
+        now = datetime.now().isoformat(timespec="seconds")
+        prev = self.placed_order
+        order = {**prev,
+                 "lines": [{k: l[k] for k in ("sku_id", "product", "qty", "selling_unit", "unit_price_inr",
+                                              "line_value_inr")} for l in c["lines"]],
+                 "total_value_inr": c["total_value_inr"], "confirmation_status": "CONFIRMED",
+                 "revision": int(prev.get("revision", 1)) + 1, "amended_at": now,
+                 "previous_revisions": prev.get("previous_revisions", []) + [
+                     {"revision": int(prev.get("revision", 1)), "lines": prev["lines"],
+                      "total_value_inr": prev["total_value_inr"]}]}
+        path = self.store.write_json("orders", self.order_id, order)
+        self.placed_order, self.amending = order, False
+        self.outcome = "ORDER_PLACED"
+        return {"ok": True, "order_id": self.order_id, "status": "order_updated", "revision": order["revision"],
+                "total_value_inr": c["total_value_inr"], "file": str(path),
+                "instruction": "Tell them the order is updated, then ask if there is anything else."}
+
+    # ── Tool 10 ─────────────────────────────────────────────────────────────
+    def end_call(self, reason: str = "") -> dict:
+        """The retailer agreed to end the call (or said goodbye). The runtime hangs up after Priya's goodbye."""
+        if self.pending_cancel:
+            return {"ok": False, "error": "cancel_open",
+                    "message": "A cancellation is half-done. Finish it (ask why, then cancel_order again) first."}
+        if self.amending:
+            return {"ok": False, "error": "change_not_saved",
+                    "message": f"The retailer changed placed order {self.order_id} but the change is not confirmed. "
+                               "Read it back and ask for a yes, or ask if they want to keep the original order."}
+        self.end_reason = reason or "retailer agreed to end"
+        if not self.outcome:
+            self.outcome = "NO_ORDER" if not self.cart else "ABANDONED_WITH_CART"
+        self.ended = True
+        return {"ok": True, "instruction": "Say one short, warm goodbye in their language now. Nothing else."}
 
     # ── Tool 9 ──────────────────────────────────────────────────────────────
     def cancel_order(self, reason_category: str = "OTHER", details: str = "", improvement_suggestion: str = "",
@@ -832,7 +905,7 @@ class CallSession:
 
     def _order_status(self) -> str:
         if self.order_id:
-            return "PLACED_ACTIVE"
+            return "PLACED_CHANGE_NOT_SAVED" if self.amending else "PLACED_ACTIVE"
         if self.cart:
             return "CART_OPEN"
         return "CANCELLED" if self.cancelled_orders else "NO_ORDER"
@@ -867,6 +940,7 @@ class CallSession:
             # the retailer may want a different order instead: start again from an empty cart
             self.cancelled_orders.append(cancelled)
             self.order_id, self.placed_order = None, None
+            self.amending = False
             self.cart.clear()
             self.cart_version += 1
         elif self.cart:
@@ -1041,6 +1115,10 @@ class CallSession:
                                                           "at": datetime.now().isoformat(timespec="seconds")})
         if (asked := self.human_requested()) and not self._logged_ok("HUMAN_ESCALATION"):
             self._auto_escalate("HUMAN_ESCALATION", f"Retailer asked for a person; the agent did not log it: {asked[:200]}")
+        if self.amending:  # the retailer changed a placed order but never confirmed the change
+            self._auto_escalate("ORDER_CHANGE_NOT_CONFIRMED",
+                                f"Order {self.order_id} kept as originally confirmed; the retailer asked for changes "
+                                f"that were not confirmed: {self._cart_lines()['lines']}")
         if self.unclear_qty_blocks and not self._logged_ok("UNCLEAR_INPUT"):
             self._auto_escalate("UNCLEAR_INPUT", f"{self.unclear_qty_blocks} unclear quantity answer(s) blocked; the "
                                                  "agent did not log UNCLEAR_INPUT")
@@ -1051,6 +1129,7 @@ class CallSession:
                "started_at": self.started_at, "ended_at": datetime.now().isoformat(timespec="seconds"),
                "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
                "cancelled_order_ids": [o["order_id"] for o in self.cancelled_orders],
+               "unsaved_order_change": bool(self.amending), "end_reason": self.end_reason,
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations}
@@ -1065,7 +1144,7 @@ class CallSession:
 
 TOOL_NAMES = ["verify_retailer_identity", "search_sku_and_stock", "update_cart", "get_cart_summary",
               "confirm_and_submit_order", "schedule_callback", "set_do_not_call", "log_escalation_or_insight",
-              "cancel_order"]
+              "cancel_order", "end_call"]
 
 # ── Quantity words (CS11 / CS18) ─────────────────────────────────────────────
 _NUM_WORDS = {
@@ -1203,6 +1282,7 @@ NOT_DONE_NOTES = {
     "confirm_and_submit_order": "THE ORDER IS NOT PLACED. Do not tell the retailer it is confirmed or placed. Fix what "
                                 "the error says, then ask again and wait for their yes.",
     "cancel_order": "NOTHING IS CANCELLED YET. Do not tell the retailer it is cancelled. Follow the message.",
+    "end_call": "THE CALL IS STILL ON. Do not say goodbye yet. Finish what the message says first.",
     "update_cart": "THE ITEM WAS NOT ADDED OR CHANGED. Do not say it was added. Tell the retailer what happened.",
     "_default": "THIS ACTION DID NOT HAPPEN. Do not tell the retailer it is done.",
 }
@@ -1286,6 +1366,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
          "improvement_suggestion": {"type": "string", "description": "what they said would make them order"},
          "retailer_changed_mind": {"type": "boolean", "description": "true if, after the fix you offered, they keep the order"}},
          "required": []}},
+    {"name": "end_call",
+     "description": "End the call after the retailer agrees there is nothing else (or says goodbye). Say a short "
+                    "goodbye in the same turn. Refused while a cancel or an order change is unfinished.",
+     "parameters": {"type": "object", "properties": {"reason": {"type": "string"}}}},
 ]
 
 

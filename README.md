@@ -24,7 +24,7 @@ Models are config: `TEXT_MODEL` / `LIVE_MODEL` in `voice_agent.py`, or `--model`
 
 | File | Layer | What it does |
 |---|---|---|
-| `data_engine.py` | 0, 1, 3 | Excel to SQLite + validation; decision engine (call queue, recommendations, cross-sell, pre-call brief); `CallSession` with the 9 guardrail tools; outputs under `outputs/` |
+| `data_engine.py` | 0, 1, 3 | Excel to SQLite + validation; decision engine (call queue, recommendations, cross-sell, pre-call brief); `CallSession` with the 10 guardrail tools; outputs under `outputs/` |
 | `voice_agent.py` | 2 | System prompt from the brief; Gemini Live voice loop (16 kHz in, 24 kHz out, barge-in, transcripts); text mode with the same tools; language-switch notes; false-claim guard |
 | `ui.py` | 4 | Demo console: call queue, pre-call brief, live transcript, live cart at billing price, every tool call (OK / BLOCKED + reason), outputs, KPIs; text or voice calls |
 | `live_smoke.py` | test | Scripted Live calls (order, cancel, language switch) without a microphone |
@@ -44,5 +44,6 @@ Outputs: `outputs/orders/*.json` (OMS), `callbacks`, `escalations`, `insights`, 
 - Confirm needs a read-back of the latest cart and an explicit yes (CS17).
 - Second unclear input escalates to a human callback (CS18). DNC is persisted immediately (CS16).
 - Cancellation is two-step and server-owned: the agent must ask why and how to improve; an open request is completed and flagged at hang-up.
+- A placed order can be changed in place (only the lines the retailer mentions), then read back and re-confirmed as the same order with a revision number; the call ends through end_call once the retailer says that is all.
 - The agent's words are checked against real state after every turn; a false "order confirmed / cancelled" is corrected.
 - Language follows the retailer on every switch (script + Hinglish detection); Assamese is tier 2 (offer Hindi/English or a callback).
