@@ -1146,6 +1146,10 @@ def ambiguous_quantity(text: str) -> str:
 
 
 def vague_quantity(text: str) -> bool:
+    # "jitna hai bhej do" = "send whatever you have": a clear answer to Priya offering the available stock (CS13),
+    # unlike "pehle jitna" (as much as before), which stays vague.
+    import re
+    text = re.sub(r"\b(jitna|jitne|jitni|jo)\s+(bhi\s+)?(hai|hain|available)\b", " ", (text or "").lower())
     return any(t in _VAGUE for t in _qty_tokens(text))
 
 

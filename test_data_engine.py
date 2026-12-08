@@ -423,6 +423,13 @@ def test_clear_yes_to_exact_proposed_number(store):
     assert add(s, sku, 6)["ok"]
 
 
+def test_whatever_is_available_accepts_offered_stock(store):
+    s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
+    said(s, "Haan jitna hai bhej do", agent_before="Abhi sirf 7 piece available hain. 7 le lein?")
+    assert add(s, sku, 7)["ok"]
+    assert vague_quantity("pehle jitna bhej do")
+
+
 def test_yes_does_not_cover_a_different_number(store):
     s, sku = session(store), in_stock_sku(store, "R002")["SKU_ID"]
     said(s, "haan theek hai", agent_before="6 piece kar doon?")
