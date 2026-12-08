@@ -279,9 +279,28 @@ def test_cancel_after_confirmation_restores_stock(store, tmp_path):
                     "improvement_suggestion": "scheme ho to batana"})
     assert r["ok"] and r["stage"] == "AFTER_CONFIRMATION" and s.outcome == "ORDER_CANCELLED"
     assert store.stock("R002", sku["SKU_ID"]) == before
-    order = json.loads((tmp_path / "orders" / (s.order_id + ".json")).read_text(encoding="utf-8"))
+    order = json.loads((tmp_path / "orders" / (r["order_id"] + ".json")).read_text(encoding="utf-8"))
     assert order["confirmation_status"] == "CANCELLED" and order["cancel_reason"] == "PRICE_TOO_HIGH"
     assert order["cancel_details"] == "रेट ज़्यादा है"
+
+
+def test_new_order_after_cancelling_a_confirmed_one(store, tmp_path):
+    """guru 2026-12-08: confirm 5, then 'cancel that and make it 10'. The fresh order must be possible."""
+    s, sku = _placed(store)
+    first = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
+    r = _cancel(s, {"reason_category": "OTHER", "details": "wants 10 instead of 3"})
+    assert r["stage"] == "AFTER_CONFIRMATION" and s.order_id is None and not s.cart
+    assert s._order_status() == "CANCELLED"
+    s.note_user_turn("10 piece bhej do")
+    assert s.call_tool("update_cart", {"sku_id": sku["SKU_ID"], "qty": 10, "action": "add"})["ok"]
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
+    s.call_tool("get_cart_summary")
+    second = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    assert second["ok"] and second["order_id"] != first and s.outcome == "ORDER_PLACED"
+    assert json.loads((tmp_path / "orders" / (first + ".json")).read_text(encoding="utf-8"))["confirmation_status"] == "CANCELLED"
+    assert s.placed_order["lines"][0]["qty"] == 10
+    rec = s.close()
+    assert rec["order_id"] == second["order_id"] and rec["cancelled_order_ids"] == [first]
 
 
 def test_cancel_unknown_reason_becomes_other(store):

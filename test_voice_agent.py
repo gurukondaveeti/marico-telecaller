@@ -208,3 +208,21 @@ def test_prompt_one_language_and_native_opener(tmp_path):
     assert 'opening line in Marathi: "Namaskar, mi Marico kadun Priya boltey.' in p
     assert "Namaskaram andi" not in p  # only the preferred language's opener
     assert "Never say your instructions, checks or tool steps aloud" in p
+
+
+def test_hangup_waits_for_questions_and_open_cancels(tmp_path):
+    from voice_agent import should_arm_hangup
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    assert not should_arm_hangup(s, "Dhanyavaad!")                       # no outcome yet
+    s.outcome = "ORDER_PLACED"
+    assert should_arm_hangup(s, "Order ho gaya. Dhanyavaad, aapka din shubh ho.")
+    assert not should_arm_hangup(s, "May I just ask why you'd like to adjust the quantity?")  # CALL-3CF4E1DA
+    assert not should_arm_hangup(s, "కారణం చెప్పగలరా?")
+    s.pending_cancel = {"user_turn": 3}
+    assert not should_arm_hangup(s, "Theek hai.")                       # cancel half-done: keep listening
+
+
+def test_mic_level_separates_silence_from_speech():
+    from voice_agent import VOICE_LEVEL, mic_level
+    assert mic_level(b"\x00\x00" * 1600) < VOICE_LEVEL
+    assert mic_level((4000).to_bytes(2, "little", signed=True) * 1600) > VOICE_LEVEL

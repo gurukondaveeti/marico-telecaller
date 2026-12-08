@@ -94,7 +94,8 @@ class Console:
         return {"active": not s.ended, "mode": self.mode, "call_id": s.call_id, "retailer_id": s.retailer_id,
                 "retailer_name": s.brief["public"]["retailer_name"], "language": s.language,
                 "verified": s.verified, "cart": cart, "outcome": s.outcome, "order_id": s.order_id,
-                "order_status": (order or {}).get("confirmation_status"),
+                "order_status": (order or {}).get("confirmation_status") or
+                                ("CANCELLED" if getattr(s, "cancelled_orders", None) and not cart["lines"] else None),
                 "order": order, "unclear_count": s.unclear_count,
                 "claim_corrections": len(getattr(s, "claim_corrections", []) or []),
                 "language_switches": s.language_switches}

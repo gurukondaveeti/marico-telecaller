@@ -340,6 +340,33 @@ def human_note(session: CallSession, text: str) -> str | None:
             "log_escalation_or_insight with type HUMAN_ESCALATION now, then offer a callback. Do not promise a time.]")
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Auto hang-up (voice). Only after an outcome, never while a question or a cancel is open,
+# and pushed back whenever the mic hears the retailer speaking.
+# ─────────────────────────────────────────────────────────────────────────────
+HANGUP_AFTER_S = 15
+VOICE_LEVEL = 700  # RMS of 16-bit mic audio treated as speech; room noise is usually well below this
+
+
+def mic_level(pcm16: bytes) -> float:
+    from array import array
+    a = array("h", pcm16[: len(pcm16) - len(pcm16) % 2])
+    if not a:
+        return 0.0
+    return (sum(x * x for x in a) / len(a)) ** 0.5
+
+
+def should_arm_hangup(session: CallSession, said: str) -> bool:
+    """Start the hang-up timer only when the call has an outcome, nothing is half-done, and Priya's last turn
+    was not a question (a question means she is waiting for the retailer)."""
+    if not session.outcome or session.pending_cancel:
+        return False
+    text = (said or "").strip()
+    if not text or text.rstrip(" .!\"'\u0964").endswith(("?", "\uff1f")):
+        return False
+    return True
+
+
 def console_events(kind: str, data: dict) -> None:
     if kind == "tool":
         res = data["result"]
@@ -473,9 +500,13 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
     print(f"── Voice call to {rid} {session.brief['public']['retailer_name']} via {model}. Ctrl+C to hang up.\n")
     done = asyncio.Event()
     hangup_at: list = [None]  # auto hang-up a few seconds after the closing line, unless the retailer speaks
+    last_voice: list = [0.0]   # last time the mic heard speech-level sound (transcripts can lag by seconds)
 
     def mic_cb(indata, frames, t, status):
-        loop.call_soon_threadsafe(mic_q.put_nowait, bytes(indata))
+        data = bytes(indata)
+        if mic_level(data) >= VOICE_LEVEL:
+            loop.call_soon_threadsafe(last_voice.__setitem__, 0, loop.time())
+        loop.call_soon_threadsafe(mic_q.put_nowait, data)
 
     try:
         async with client.aio.live.connect(model=model, config=config) as live:
@@ -554,8 +585,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                 if session.ended:
                                     done.set()
                                     return
-                                if session.outcome:  # order placed / cancelled / callback: wait briefly, then hang up
-                                    hangup_at[0] = loop.time() + 8
+                                if should_arm_hangup(session, said):  # outcome reached, nothing open, not a question
+                                    hangup_at[0] = loop.time() + HANGUP_AFTER_S
                         if msg.tool_call:
                             responses = []
                             for fc in msg.tool_call.function_calls or []:
@@ -568,6 +599,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
             async def watchdog():
                 while not done.is_set():
                     await asyncio.sleep(0.5)
+                    if hangup_at[0] is not None and loop.time() - last_voice[0] < HANGUP_AFTER_S:
+                        hangup_at[0] = loop.time() + HANGUP_AFTER_S  # the retailer is still talking
                     if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
                         done.set()
                     if stop is not None and stop.is_set():  # hang-up from the demo UI

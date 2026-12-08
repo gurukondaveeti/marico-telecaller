@@ -433,6 +433,7 @@ class CallSession:
     outcome: str | None = None
     order_id: str | None = None
     placed_order: dict | None = None
+    cancelled_orders: list = field(default_factory=list)  # orders placed then cancelled in this call
     user_turns: int = 0                 # incremented by the agent runtime each time the retailer speaks
     user_texts: list = field(default_factory=list)  # (turn number, what the retailer said)
     agent_texts: list = field(default_factory=list)  # (retailer turn number it followed, what the agent said)
@@ -482,7 +483,7 @@ class CallSession:
         claims = agent_claims(text)
         note = None
         if "confirmed" in claims and not (self.order_id and self.outcome == "ORDER_PLACED"):
-            if self.order_id and self.outcome in CANCELLED_OUTCOMES:
+            if self.cancelled_orders and not self.order_id and self.outcome in CANCELLED_OUTCOMES:
                 note = ("[System check: the order was CANCELLED, but you just said it is confirmed. Correct yourself "
                         "now in the retailer's language: the order is cancelled.]")
             else:
@@ -830,9 +831,11 @@ class CallSession:
         return self._complete_cancel(cat, details, improvement_suggestion)
 
     def _order_status(self) -> str:
-        if self.order_id and self.placed_order and self.placed_order.get("confirmation_status") == "CANCELLED":
-            return "CANCELLED"
-        return "PLACED_ACTIVE" if self.order_id else ("CART_OPEN" if self.cart else "NO_ORDER")
+        if self.order_id:
+            return "PLACED_ACTIVE"
+        if self.cart:
+            return "CART_OPEN"
+        return "CANCELLED" if self.cancelled_orders else "NO_ORDER"
 
     def _retailer_words_since(self, turn: int) -> str:
         return " | ".join(t for n, t in self.user_texts if n > turn and t.strip())
@@ -861,6 +864,11 @@ class CallSession:
             rec.update({"stage": "AFTER_CONFIRMATION", "order_id": self.order_id,
                         "value_lost_inr": cancelled["total_value_inr"]})
             self.outcome = "ORDER_CANCELLED"
+            # the retailer may want a different order instead: start again from an empty cart
+            self.cancelled_orders.append(cancelled)
+            self.order_id, self.placed_order = None, None
+            self.cart.clear()
+            self.cart_version += 1
         elif self.cart:
             rec.update({"stage": "BEFORE_CONFIRMATION", "value_lost_inr": self._cart_lines()["total_value_inr"],
                         "lines": [{"sku_id": s, "qty": q} for s, q in self.cart.items()]})
@@ -873,17 +881,19 @@ class CallSession:
                 self.outcome = "NO_ORDER"
         self.store.append_jsonl("cancellations", rec)
         self.completed_cancel = {"id": rec["id"], "turn": self.user_turns, "has_improvement": bool(improvement.strip())}
-        msg = {"AFTER_CONFIRMATION": "The order is cancelled and will not go to the distributor.",
+        msg = {"AFTER_CONFIRMATION": "The order is cancelled and will not go to the distributor. The cart is empty: "
+                                     "if they want a different order instead, take it fresh and confirm it as usual.",
                "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
                "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
                                    "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
         if improvement.strip() or auto:
-            instr = ("Now confirm in one line that it is cancelled and thank them for the feedback. If you promise a "
-                     "callback, call schedule_callback. Never mention schemes. Close politely.")
+            instr = ("Now confirm in one line that it is cancelled and thank them for the feedback. If they want a "
+                     "different order instead, take it now. If you promise a callback, call schedule_callback. Never "
+                     "mention schemes. Otherwise close politely.")
         else:
             instr = ("Confirm in one line that it is cancelled, then ask exactly once: 'Aage ke liye hum kya behtar "
-                     "kar sakte hain?' (in their language) and listen. Their answer is recorded automatically. Then "
-                     "thank them and close. If you promise a callback, call schedule_callback. Never mention schemes.")
+                     "kar sakte hain?' (in their language) and listen. Their answer is recorded automatically. If they want a "
+                     "different order instead, take it now; otherwise thank them and close. If you promise a callback, call schedule_callback. Never mention schemes.")
         return {"ok": True, "status": "cancelled", **rec, "message": msg, "instruction": instr}
 
     # ── Tool 6 ──────────────────────────────────────────────────────────────
@@ -1040,6 +1050,7 @@ class CallSession:
         rec = {"call_id": self.call_id, "retailer_id": self.retailer_id, "language": self.language,
                "started_at": self.started_at, "ended_at": datetime.now().isoformat(timespec="seconds"),
                "outcome": self.outcome, "order_id": self.order_id, "verified": self.verified,
+               "cancelled_order_ids": [o["order_id"] for o in self.cancelled_orders],
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations}
