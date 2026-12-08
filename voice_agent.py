@@ -250,6 +250,7 @@ class TextAgent:
         if retailer_text != KICKOFF:
             self.session.note_user_turn(retailer_text)
             if (lang := observe_language(self.session, retailer_text)):
+                self.on_event("language", {"lang": lang})
                 model_text = language_note(lang) + " " + retailer_text
         reply = self._run(model_text)
         fix = self.session.check_agent_claims(reply) if reply else None
@@ -313,12 +314,14 @@ def run_text(rid: str, model: str) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # Voice mode (Gemini Live)
 # ─────────────────────────────────────────────────────────────────────────────
-async def run_voice(rid: str, model: str) -> None:
+async def run_voice(rid: str, model: str, on_event: EventFn = console_events, session: CallSession | None = None,
+                    stop: asyncio.Event | None = None) -> dict:
+    """Voice call over Gemini Live. on_event receives transcript / tool / guard events (console or the demo UI);
+    setting `stop` hangs up. Returns the call-log record."""
     import sounddevice as sd  # pip install sounddevice
     from google.genai import types
 
-    store = DataStore()
-    session = CallSession(store, rid)
+    session = session or CallSession(DataStore(), rid)
     client = _client()
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
@@ -376,7 +379,7 @@ async def run_voice(rid: str, model: str) -> None:
                                 if not lang_noted and sum(ch.isalpha() for ch in heard) >= 8:
                                     if (lang := observe_language(session, heard)):
                                         lang_noted = True
-                                        console_events("language", {"lang": lang})
+                                        on_event("language", {"lang": lang})
                                         await live.send_client_content(
                                             turns=types.Content(role="user", parts=[types.Part(text=language_note(lang))]),
                                             turn_complete=False)
@@ -388,9 +391,9 @@ async def run_voice(rid: str, model: str) -> None:
                                         playback.put_nowait(p.inline_data.data)
                             if sc.turn_complete:
                                 if user_buf:
-                                    console_events("user_transcript", {"text": "".join(user_buf).strip()})
+                                    on_event("user_transcript", {"text": "".join(user_buf).strip()})
                                 if agent_buf:
-                                    console_events("agent_transcript", {"text": "".join(agent_buf).strip()})
+                                    on_event("agent_transcript", {"text": "".join(agent_buf).strip()})
                                     session.note_agent_text("".join(agent_buf))
                                 said = "".join(agent_buf)
                                 user_buf, agent_buf = [], []
@@ -399,7 +402,7 @@ async def run_voice(rid: str, model: str) -> None:
                                 # Guard: she must never tell the retailer something the tools say is false.
                                 fix = session.check_agent_claims(said) if said else None
                                 if fix and len(session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
-                                    console_events("correction", {"note": fix})
+                                    on_event("correction", {"note": fix})
                                     hangup_at[0] = None
                                     await live.send_client_content(
                                         turns=types.Content(role="user", parts=[types.Part(text=fix)]),
@@ -415,7 +418,7 @@ async def run_voice(rid: str, model: str) -> None:
                             for fc in msg.tool_call.function_calls or []:
                                 args = dict(fc.args or {})
                                 result = session.call_tool(fc.name, args)
-                                console_events("tool", {"name": fc.name, "args": args, "result": result})
+                                on_event("tool", {"name": fc.name, "args": args, "result": result})
                                 responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
                             await live.send_tool_response(function_responses=responses)
 
@@ -423,6 +426,8 @@ async def run_voice(rid: str, model: str) -> None:
                 while not done.is_set():
                     await asyncio.sleep(0.5)
                     if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
+                        done.set()
+                    if stop is not None and stop.is_set():  # hang-up from the demo UI
                         done.set()
 
             tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
@@ -433,7 +438,10 @@ async def run_voice(rid: str, model: str) -> None:
                 for t in tasks:
                     t.cancel()
     finally:  # always log the call, including Ctrl+C hang-ups
-        print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+        rec = session.close()
+        on_event("call_ended", rec)
+        print("\n── Call log:", json.dumps(rec, ensure_ascii=False))
+    return rec
 
 
 # ─────────────────────────────────────────────────────────────────────────────

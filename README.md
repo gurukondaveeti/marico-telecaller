@@ -1,13 +1,48 @@
 # Marico GT telecalling agent
 
-Step 1 done: `data_engine.py` = Layer 0 (data + outputs), Layer 1 (decision engine), Layer 3 (8 guardrail tools).
+An AI telecaller ("Priya") that phones General Trade retailers, recommends a replenishment order, offers one
+cross-sell, takes the order in the retailer's language and writes an OMS-ready JSON. The LLM owns the
+conversation; deterministic Python owns every fact (stock at the mapped distributor, billing price, units,
+cart, totals, confirmation). See `architecture_final.md`.
 
-    pip install pandas openpyxl pytest
-    python data_engine.py R002          # validation report, call queue, brief for a retailer
-    python -m pytest -q test_data_engine.py   # 23 guardrail tests
+## Run
 
-- `DataStore`: Excel -> SQLite, validation issues in `store.issues`, outputs under `outputs/` (orders/*.json, callbacks / escalations / insights / dnc_updates / call_log .jsonl).
-- `DecisionEngine`: `call_queue(now)`, `recommendations(rid)`, `cross_sell(rid)`, `build_brief(rid)` (public part vs identity-gated part).
-- `CallSession(store, rid)`: refuses DNC retailers. `call_tool(name, args)` dispatches the 8 tools; `TOOL_SCHEMAS` are ready for Gemini function declarations. `close()` writes the call log.
+    pip install -r requirements.txt
+    python -m pytest -q                      # all offline tests, no API key needed
 
-Guardrails: identity gate (CS15), stock at mapped distributor only, billing price only, unit gate (box/case/peti never converted, CS07; litres only for litre packs; dozen = 12), add-on-existing blocked so 10 -> 15 is an update not 25 (CS04), stock cap with available qty + alternatives (CS03/CS13), cross-sell revealed only after the first cart line and only once, confirm requires a read-back of the latest cart (CS17), second UNCLEAR_INPUT escalates (CS18), DNC persisted (CS16).
+    # GEMINI_API_KEY must be set in the environment for the next commands
+    python ui.py                             # demo console, open http://127.0.0.1:8000
+    python voice_agent.py --mode text --retailer R002    # type as the retailer
+    python voice_agent.py --mode voice --retailer R002   # talk through mic + speaker (Gemini Live)
+    python live_smoke.py --scenario order|cancel|switch  # scripted Live check without a mic
+    python data_engine.py R002               # data validation, call queue, pre-call brief
+
+Models are config: `TEXT_MODEL` / `LIVE_MODEL` in `voice_agent.py`, or `--model` / `--text-model` / `--live-model`.
+`gemini-4-live` needs API version v1beta (`GEMINI_API_VERSION`, default v1beta).
+
+## Files
+
+| File | Layer | What it does |
+|---|---|---|
+| `data_engine.py` | 0, 1, 3 | Excel to SQLite + validation; decision engine (call queue, recommendations, cross-sell, pre-call brief); `CallSession` with the 9 guardrail tools; outputs under `outputs/` |
+| `voice_agent.py` | 2 | System prompt from the brief; Gemini Live voice loop (16 kHz in, 24 kHz out, barge-in, transcripts); text mode with the same tools; language-switch notes; false-claim guard |
+| `ui.py` | 4 | Demo console: call queue, pre-call brief, live transcript, live cart at billing price, every tool call (OK / BLOCKED + reason), outputs, KPIs; text or voice calls |
+| `live_smoke.py` | test | Scripted Live calls (order, cancel, language switch) without a microphone |
+| `test_*.py` | test | Offline tests with a scripted fake model |
+
+Outputs: `outputs/orders/*.json` (OMS), `callbacks`, `escalations`, `insights`, `cancellations`, `dnc_updates`,
+`call_log` (.jsonl) and `transcripts/<call_id>.json`.
+
+## Guardrails (enforced in code, not in the prompt)
+
+- Identity gate (CS15): history and recommendations unlock only after the retailer is verified.
+- Stock only at the retailer's mapped distributor; never above Available_Stock_Units, with alternatives offered (CS03, CS13).
+- Order value at Distributor_Billing_Price_INR only, never MRP.
+- Unit gate (CS07): box, case and peti are never converted; litres only for litre packs; dozen = 12.
+- Change of quantity is an update, not an add, so 10 then 15 means 15 (CS04).
+- Cross-sell revealed only after the first cart line, offered once.
+- Confirm needs a read-back of the latest cart and an explicit yes (CS17).
+- Second unclear input escalates to a human callback (CS18). DNC is persisted immediately (CS16).
+- Cancellation is two-step and server-owned: the agent must ask why and how to improve; an open request is completed and flagged at hang-up.
+- The agent's words are checked against real state after every turn; a false "order confirmed / cancelled" is corrected.
+- Language follows the retailer on every switch (script + Hinglish detection); Assamese is tier 2 (offer Hindi/English or a callback).

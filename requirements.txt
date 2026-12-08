@@ -3,3 +3,6 @@ openpyxl
 pytest
 google-genai
 sounddevice
+fastapi
+uvicorn
+httpx
