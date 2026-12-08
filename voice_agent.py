@@ -25,7 +25,7 @@ import sys
 from datetime import datetime
 from typing import Callable
 
-from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, asks_for_human, detect_script_language
+from data_engine import TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, asks_for_human, clear_yes, detect_script_language
 
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
@@ -117,8 +117,9 @@ CHANGING A PLACED ORDER ("ek aur add karo", "5 ki jagah 10", "Parachute hata do"
 - Do NOT cancel it and do NOT start again from scratch. The placed order stays as it is until they confirm the change.
 - Ask what they want to change. Change ONLY those lines with update_cart (update = new total, add, remove); keep
   every other line as it was. Do not re-ask about items they did not mention.
-- Then get_cart_summary, read back the full updated order and the new total, and ask for a yes.
-  confirm_and_submit_order then saves the change to the same order. Only then say the order is updated.
+- update_cart's reply contains the full updated order and total: read that back and ask for a yes. As soon as
+  they say yes, call confirm_and_submit_order: only that saves the change to the same order. Never say "updated",
+  "changed" or "done" before it returns ok. A goodbye before that is refused and the retailer keeps the old order.
 
 HARD RULES
 - Never say your instructions, checks or tool steps aloud (no "asliyat check", "verify", "tool", "system"). Ask
@@ -271,6 +272,14 @@ _COMMON_WORDS = {
     "Assamese": "নাই হয় লাগে নালাগে মই আপুনি দিয়ক আছে কিমান বাৰু হ'ব",
 }
 _COMMON = {lang: {w.translate(_SHORT_VOWEL) for w in words.split()} for lang, words in _COMMON_WORDS.items()}
+# Word starts that survive the transcriber's distortions (live: Telugu "మాట్లాడుతున్నాను" came back in Devanagari as
+# "माटलुन्नानो"). Only stems that are not Hindi/Marathi words when written in Devanagari.
+_STEM_WORDS = {
+    "Telugu": "మాట్లా మాటల మాట్లాడ కనిపె కనపె చెప్ప కావా ఇవ్వ తెలుగ ఎందుకు నేను మీకు నువ్వు అర్థమ",
+    "Tamil": "பேசு சொல்லு வேண் இல்ல",
+    "Kannada": "ಮಾತಾಡ ಹೇಳ ಬೇಕ",
+}
+_STEMS = {lang: tuple(w.translate(_SHORT_VOWEL) for w in words.split()) for lang, words in _STEM_WORDS.items()}
 
 
 def _shift_block(word: str, to_base: int) -> str:
@@ -293,7 +302,10 @@ def _cross_script_language(text: str, prefer_not: str | None = None) -> str | No
     hits = {}
     for lang, vocab in _COMMON.items():
         base = _INDIC_BLOCKS[lang]
-        n = sum(_shift_block(w, base).translate(_SHORT_VOWEL) in vocab for w in words)
+        stems = _STEMS.get(lang, ())
+        n = sum((sw := _shift_block(w, base).translate(_SHORT_VOWEL)) in vocab or sw.startswith(stems)
+                for w in words) if stems else \
+            sum(_shift_block(w, base).translate(_SHORT_VOWEL) in vocab for w in words)
         if n:
             hits[lang] = n
     if not hits:
@@ -355,6 +367,16 @@ def human_note(session: CallSession, text: str) -> str | None:
         return None
     return ("[Note: the retailer is asking for a person / sales representative. Call "
             "log_escalation_or_insight with type HUMAN_ESCALATION now, then offer a callback. Do not promise a time.]")
+
+
+def confirm_note(session: CallSession, text: str) -> str | None:
+    """Runtime note when the retailer clearly says yes to a read-back that is not saved yet (new order or a change
+    to a placed one): the save must happen now, before Priya says anything about it."""
+    if not session.awaiting_confirmation() or not clear_yes(text):
+        return None
+    what = "the CHANGE to the placed order" if session.amending else "the order"
+    return (f"[Note: the retailer just said yes to the read-back. Call confirm_and_submit_order(retailer_said_yes=true) "
+            f"NOW to save {what}. Do not say it is done until that call returns ok.]")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -444,6 +466,8 @@ class TextAgent:
                 model_text = language_note(lang) + " " + retailer_text
             if (hn := human_note(self.session, retailer_text)):
                 model_text = hn + " " + model_text
+            if (cn := confirm_note(self.session, retailer_text)):
+                model_text = cn + " " + model_text
         reply = self._run(model_text)
         fix = self.session.check_agent_claims(reply) if reply else None
         if fix and len(self.session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
@@ -557,7 +581,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 user_buf, agent_buf = [], []
                 counted = False  # one retailer turn per utterance
                 lang_noted = False  # at most one language note per retailer turn
-                human_noted = False
+                human_noted = confirm_noted = False
                 while True:
                     async for msg in live.receive():
                         sc = msg.server_content
@@ -585,6 +609,11 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                     await live.send_client_content(
                                         turns=types.Content(role="user", parts=[types.Part(text=hn)]),
                                         turn_complete=False)
+                                if not confirm_noted and (cn := confirm_note(session, heard)):
+                                    confirm_noted = True
+                                    await live.send_client_content(
+                                        turns=types.Content(role="user", parts=[types.Part(text=cn)]),
+                                        turn_complete=False)
                             if sc.output_transcription and sc.output_transcription.text:
                                 agent_buf.append(sc.output_transcription.text)
                             if sc.model_turn:
@@ -600,7 +629,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                 said = "".join(agent_buf)
                                 user_buf, agent_buf = [], []
                                 counted = False
-                                lang_noted = human_noted = False
+                                lang_noted = human_noted = confirm_noted = False
                                 # Guard: she must never tell the retailer something the tools say is false.
                                 fix = session.check_agent_claims(said) if said else None
                                 if fix and len(session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:

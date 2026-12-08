@@ -509,8 +509,8 @@ def test_change_a_placed_order_in_place(store, tmp_path):
     assert r["ok"] and r["order_status"] == "PLACED_CHANGE_NOT_SAVED" and s.amending
     assert s.check_agent_claims("Aapka order confirm ho gaya hai.")      # change not saved: claim is caught
     assert s.call_tool("end_call", {})["error"] == "change_not_saved"
-    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
-    s.call_tool("get_cart_summary")
+    assert s.check_agent_claims("మీ ఆర్డర్ వివరాలు అప్‌డేట్ అయ్యాయి.")   # CALL-5AF6AF49: "updated" while unsaved
+    assert s.awaiting_confirmation()                          # update_cart's reply carried the full order
     done = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
     assert done["ok"] and done["status"] == "order_updated" and done["order_id"] == oid and done["revision"] == 2
     assert store.stock("R002", sid) == before - 5            # only the extra 2 came out of stock

@@ -484,7 +484,7 @@ class CallSession:
         cancelled while the tools say otherwise, return a correction note to send to the model at once."""
         claims = agent_claims(text)
         note = None
-        if "confirmed" in claims and self.amending:
+        if self.amending and ("confirmed" in claims or claims_update(text)):
             note = ("[System check: the CHANGE to the order is NOT saved yet. You just said it is confirmed. Correct "
                     "yourself in the retailer's language: read back the updated order and ask for their yes.]")
         elif "confirmed" in claims and not (self.order_id and self.outcome == "ORDER_PLACED"):
@@ -759,11 +759,17 @@ class CallSession:
             return {}
         if not self.amending:
             return {"order_status": "PLACED_ACTIVE", "note": "The cart matches the placed order again; nothing to save."}
-        return {"order_status": "PLACED_CHANGE_NOT_SAVED",
-                "instruction": f"This changes placed order {self.order_id}. Ask if anything else should change, then "
-                               "call get_cart_summary, read back the full updated order and get a yes; "
-                               "confirm_and_submit_order then saves the change to the same order. Until then the "
-                               "original order stands."}
+        self.summary_version = self.cart_version  # this reply carries the full updated order: it IS the read-back
+        c = self._cart_lines()
+        return {"order_status": "PLACED_CHANGE_NOT_SAVED", "updated_order_total_inr": c["total_value_inr"],
+                "instruction": f"NOT SAVED YET. This changes placed order {self.order_id}. Read back the full updated "
+                               "order from 'cart' (every line and the new total) and ask for a yes. As soon as they "
+                               "say yes, call confirm_and_submit_order: only that saves the change. Never say the "
+                               "order is updated before it returns ok. Until then the original order stands."}
+
+    def awaiting_confirmation(self) -> bool:
+        """The latest cart (new order or a change to a placed one) has been read back and only needs a yes."""
+        return bool(self.cart) and self.summary_version == self.cart_version and (self.amending or not self.order_id)
 
     def _cart_lines(self) -> dict:
         lines = [self._line(s, q) for s, q in self.cart.items()]
@@ -1313,6 +1319,21 @@ def agent_claims(text: str) -> set:
         elif any(w in low for w in _CONFIRM_TOPIC):
             out.add("confirmed")
     return out
+
+
+_UPDATE_WORDS = ("updated", "update ho", "update kar", "badal diya", "badal di", "badal gaya", "change ho gaya",
+                 "change kar diya", "change kar di", "अपडेट", "बदल दिया", "बदल दी", "बदल गया", "चेंज कर",
+                 "అప్‌డేట్", "అప్డేట్", "మార్చా", "మారింది", "మార్చేశా", "అప్ డేట్")
+
+
+def claims_update(text: str) -> bool:
+    """True if a statement (not a question) in `text` says the order was updated / changed."""
+    import re
+    for sent in re.findall(r"[^.!?।\n]+[.!?।]?", text or ""):
+        low = sent.lower().strip()
+        if low and not low.endswith("?") and any(w in low for w in _UPDATE_WORDS):
+            return True
+    return False
 
 
 CANCEL_REASONS = {"ENOUGH_STOCK", "PRICE_TOO_HIGH", "COMPETITOR_OFFER", "DELIVERY_ISSUE", "CASH_FLOW",

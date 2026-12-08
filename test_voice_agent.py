@@ -241,3 +241,31 @@ def test_hangup_fallback_after_anything_else_question(tmp_path):
 def test_prompt_has_end_call_and_in_place_change(tmp_path):
     p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R002"))
     assert "end_call" in p and "CHANGING A PLACED ORDER" in p and "Do NOT cancel it" in p
+
+
+
+def test_telugu_written_in_devanagari_is_detected(tmp_path):
+    """CALL-5AF6AF49 turn 4: Telugu speech transcribed in Hindi letters on a Hindi call."""
+    from voice_agent import observe_language
+    s = CallSession(DataStore(out_dir=tmp_path), "R062")
+    assert s.language == "Hindi"
+    assert observe_language(s, "हाँ भेज दो, ले लो भाई, ठीक है") is None
+    assert observe_language(s, "मुन्ने, नेई भाषा लो माटलुन्नानो कनपेटको।") == "Telugu"
+
+
+def test_yes_to_an_unsaved_change_nudges_the_save(tmp_path):
+    from voice_agent import confirm_note
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    sku = s.brief["gated"]["recommendations"][0]["sku_id"]
+    s.call_tool("update_cart", {"sku_id": sku, "qty": 1, "action": "add"})
+    assert confirm_note(s, "haan theek hai") is None            # not read back yet
+    s.call_tool("get_cart_summary")
+    assert "confirm_and_submit_order" in confirm_note(s, "haan theek hai")
+    assert confirm_note(s, "nahi, ek aur add karo") is None
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    assert confirm_note(s, "haan") is None                      # nothing left to save
+    s.note_user_turn("2 kar do")
+    s.call_tool("update_cart", {"sku_id": sku, "qty": 2, "action": "update"})
+    assert "CHANGE" in confirm_note(s, "ठीक है")
