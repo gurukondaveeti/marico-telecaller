@@ -13,7 +13,7 @@ import json
 from google.genai import types
 
 from data_engine import CallSession, DataStore
-from voice_agent import one_reply, MAX_CLAIM_CORRECTIONS, human_note, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
+from voice_agent import summary_reply, NOT_HEARD_NOTE, MAX_CLAIM_CORRECTIONS, human_note, language_note, observe_language, KICKOFF, LIVE_MODEL, _client, _function_declarations, build_system_prompt, console_events
 
 SCENARIOS = {
     "order": [
@@ -91,11 +91,18 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                         async for msg in live.receive():
                             if msg.tool_call:
                                 tool_used = True
+                                said_with_call = "".join(cur).strip()  # same rule as the voice call: not heard
+                                if said_with_call:
+                                    segs.append((said_with_call, True))
+                                cur.clear()
                                 resps = []
-                                for fc in msg.tool_call.function_calls or []:
+                                calls = list(msg.tool_call.function_calls or [])
+                                for i, fc in enumerate(calls):
                                     args = dict(fc.args or {})
                                     res = session.call_tool(fc.name, args)
                                     console_events("tool", {"name": fc.name, "args": args, "result": res})
+                                    if said_with_call and i == len(calls) - 1:
+                                        res = {**res, "retailer_heard": NOT_HEARD_NOTE}
                                     resps.append(types.FunctionResponse(id=fc.id, name=fc.name, response=res))
                                 await live.send_tool_response(function_responses=resps)
                             sc = msg.server_content
@@ -109,7 +116,7 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                                             audio[0] += len(p.inline_data.data)
                                 if sc.turn_complete:
                                     if "".join(cur).strip():
-                                        segs.append("".join(cur).strip())
+                                        segs.append(("".join(cur).strip(), False))
                                     cur.clear()
                                     break
                         waiting = tool_used
@@ -118,8 +125,13 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
                     await asyncio.wait_for(collect(), timeout=REPLY_TIMEOUT_S)
                 except asyncio.TimeoutError:  # model went quiet after a tool result: move on, don't hang
                     buf.append(f"  (no reply within {REPLY_TIMEOUT_S}s)")
-                # Same rule as the voice call: after her question, further replies are held back (not heard).
-                heard, held = one_reply(segs)
+                # Same rules as the voice call: what she said with a tool call is not heard (one summary reply
+                # after the last tool result), and after her question further replies are held back.
+                heard, held, _ = summary_reply(segs)
+                finals = [t for t, with_call in segs if t and not with_call]
+                if len(finals) > 1:
+                    keep = next((i for i, t in enumerate(finals) if t.rstrip().endswith("?")), len(finals) - 1)
+                    heard, held = " ".join(finals[:keep + 1]), held + finals[keep + 1:]
                 if held:
                     session.held_back.append({"turn": session.user_turns, "text": " ".join(held)})
                     console_events("held_back", {"text": " | ".join(held)})
