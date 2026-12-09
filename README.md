@@ -15,6 +15,7 @@ cart, totals, confirmation). See `architecture_final.md`.
     python voice_agent.py --mode text --retailer R002    # type as the retailer
     python voice_agent.py --mode voice --retailer R002   # talk through mic + speaker (Gemini Live)
     python live_smoke.py --scenario order|cancel|switch  # scripted Live check without a mic
+    python scenario_harness.py --only CS01,CS04 -v     # the 19 Call_Scenarios with a simulated retailer
     python data_engine.py R002               # data validation, call queue, pre-call brief
 
 Models are config: `TEXT_MODEL` / `LIVE_MODEL` in `voice_agent.py`, or `--model` / `--text-model` / `--live-model`.
@@ -28,6 +29,7 @@ Models are config: `TEXT_MODEL` / `LIVE_MODEL` in `voice_agent.py`, or `--model`
 | `voice_agent.py` | 2 | System prompt from the brief; Gemini Live voice loop (16 kHz in, 24 kHz out, barge-in, transcripts); text mode with the same tools; language-switch notes; false-claim guard |
 | `ui.py` | 4 | Demo console: call queue, pre-call brief, live transcript, live cart at billing price, every tool call (OK / BLOCKED + reason), outputs, KPIs; text or voice calls |
 | `live_smoke.py` | test | Scripted Live calls (order, cancel, language switch) without a microphone |
+| `scenario_harness.py` | test | Runs the 19 Call_Scenarios against the agent with a simulated retailer and grades each call on facts; report in `outputs/harness/<run>/report.md` |
 | `test_*.py` | test | Offline tests with a scripted fake model |
 
 Outputs: `outputs/orders/*.json` (OMS), `callbacks`, `escalations`, `insights`, `cancellations`, `dnc_updates`,
