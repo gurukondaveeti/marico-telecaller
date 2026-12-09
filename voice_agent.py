@@ -455,7 +455,10 @@ def hangup_delay(session: CallSession, said: str) -> float | None:
 # retailer sentence plus three tool calls became up to four replies (CALL-1C55F6B1 turn 5, CALL-D83C1688 turn 5,
 # CALL-77235983 turn 6). Fix: whatever she says in the same breath as a tool call is held back; the retailer hears
 # only the reply made after the last tool result, which has every result in hand and so sums them up once.
-SUMMARY_HOLD_S = float(os.environ.get("PRIYA_SUMMARY_HOLD_S", "2.0"))   # longest wait before her audio must start
+# Longest wait before her audio must start. guru found 2.0 s noticeable (2026-12-09). With the "tools first"
+# prompt rule the model calls tools before speaking, so a tool call that comes after more than ~0.8 s of speech is
+# rare; reply_timing in the call log shows the real numbers so this can be tuned.
+SUMMARY_HOLD_S = float(os.environ.get("PRIYA_SUMMARY_HOLD_S", "0.8"))
 SUMMARY_FALLBACK_S = float(os.environ.get("PRIYA_SUMMARY_FALLBACK_S", "5.0"))  # silence after a dropped reply
 NOT_HEARD_NOTE = ("Nothing you said before this result was played to the retailer. Your next reply is the only "
                   "thing they hear: give the outcome and your next question in one short reply.")
@@ -469,8 +472,9 @@ class ReplyGate:
     If a dropped segment is followed by silence (the model says nothing after the tool result), the dropped audio
     is played after all, so the retailer is never left with dead air."""
 
-    def __init__(self, hold_s: float, now: Callable[[], float]):
+    def __init__(self, hold_s: float, now: Callable[[], float], log: list | None = None):
         self.hold_s, self.now = hold_s, now
+        self.log = log if log is not None else []  # one entry per segment: how long it was held and how it ended
         self.audio: list[bytes] = []
         self.text: list[str] = []
         self.started: float | None = None
@@ -478,6 +482,10 @@ class ReplyGate:
         self.fallback: tuple[list[bytes], str] | None = None
         self.dropped_at: float | None = None
         self.late_text = False  # transcript of dropped speech can arrive after the tool call
+
+    def _note(self, end: str) -> None:
+        if self.started is not None:
+            self.log.append({"held_ms": round((self.now() - self.started) * 1000), "end": end})
 
     def _clear(self) -> None:
         self.audio, self.text, self.started, self.streaming = [], [], None, False
@@ -492,6 +500,7 @@ class ReplyGate:
             self.started = self.now()
         self.audio.append(data)
         if self.now() - self.started >= self.hold_s:
+            self._note("released_at_cap")
             self.streaming = True
             out, self.audio = self.audio, []
             return out
@@ -510,8 +519,11 @@ class ReplyGate:
         """A tool call arrived. Returns (heard_text, dropped_text) for the segment so far."""
         text = "".join(self.text)
         if self.streaming or not (self.audio or text.strip()):
+            if self.streaming:
+                self._note("tool_call_after_heard")
             self._clear()
             return text, ""
+        self._note("dropped_tool_call")
         self.fallback, self.dropped_at = (self.audio, text), self.now()
         self._clear()
         self.late_text = True
@@ -520,6 +532,8 @@ class ReplyGate:
     def finish(self) -> tuple[list[bytes], str]:
         """turn_complete: returns (chunks to play, text heard)."""
         out, text = self.audio, "".join(self.text)
+        if out and not self.streaming:
+            self._note("released_at_turn_end")
         self._clear()
         return out, text
 
@@ -713,7 +727,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 human_noted = confirm_noted = False
                 waiting = False  # Priya asked a question and the retailer has not spoken since: she stays quiet
                 turn_held = None  # whether the model turn in progress is held back (decided when it starts)
-                gate = ReplyGate(SUMMARY_HOLD_S, loop.time)  # one summary reply after tool calls
+                gate = ReplyGate(SUMMARY_HOLD_S, loop.time, session.reply_timing)  # one summary reply after tools
                 gates.append(gate)
                 while True:
                     async for msg in live.receive():

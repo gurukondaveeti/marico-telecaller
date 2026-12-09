@@ -366,6 +366,14 @@ def test_reply_gate_drops_speech_before_a_tool_call_and_bounds_the_delay():
     assert g.due_fallback() is None
     clock[0] = 10.0
     assert g.due_fallback() == ([b"bye"], "Selavu andi!")
+    assert [e["end"] for e in g.log] == ["dropped_tool_call", "released_at_turn_end", "released_at_cap",
+                                         "tool_call_after_heard", "dropped_tool_call"]
+    assert g.log[2]["held_ms"] == 2500
+
+
+def test_default_hold_is_under_a_second():
+    import voice_agent
+    assert voice_agent.SUMMARY_HOLD_S <= 1.0
 
 
 def _placed_ready_r002(tmp_path):

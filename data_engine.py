@@ -446,6 +446,7 @@ class CallSession:
     language_switches: list = field(default_factory=list)
     claim_corrections: list = field(default_factory=list)  # times the agent claimed something the tools say is false
     held_back: list = field(default_factory=list)  # extra replies after her question, never played to the retailer
+    reply_timing: list = field(default_factory=list)  # voice: how long each reply was held before playing (ms)
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
@@ -1211,7 +1212,7 @@ class CallSession:
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations,
-               "held_back_replies": self.held_back}
+               "held_back_replies": self.held_back, "reply_timing": self.reply_timing}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
