@@ -370,7 +370,7 @@ async function poll(){try{const r=await api("/api/events?after="+after);for(cons
   else if(e.kind==="tool")addTool(d,e.t);
   else if(e.kind==="language")addSys("Retailer switched to "+d.lang+": agent told to follow");
   else if(e.kind==="correction")addSys("Guard: false claim caught, agent told to correct herself","warn");
-  else if(e.kind==="held_back")addSys("Held back (she had asked a question, not spoken): "+e.data.text);
+  else if(e.kind==="held_back")addSys("Held back, not played to the retailer: "+e.data.text);
   else if(e.kind==="call_started"){$("transcript").innerHTML="";$("tools").innerHTML="";addSys(`Call started (${d.mode}, ${d.model})`)}
   else if(e.kind==="call_ended"){addSys(`Call ended: ${d.outcome||""}${d.order_id?" · "+d.order_id:""}`);refreshSide()}
   else if(e.kind==="error")addSys(d.message,"bad")}
