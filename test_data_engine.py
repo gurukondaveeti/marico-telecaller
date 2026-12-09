@@ -682,3 +682,17 @@ def test_yes_with_nothing_else_still_confirms(store):
     s, sku = _placed(store)
     s.note_user_turn("Sare andi, inkemi ledu, confirm cheyandi")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+
+
+def test_complaint_is_for_a_person_to_verify_with_the_retailers_words(tmp_path):
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R033")
+    s.note_user_turn("Avunandi, nene owner ni")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.note_user_turn("Poyina order lo 10 cheppanu, 16 vachayi")
+    r = s.call_tool("log_escalation_or_insight", {"type": "COMPLAINT", "details": "received 16 instead of 10"})
+    assert r["ok"] and r["needs_human_verification"] is True
+    assert "16 vachayi" in r["retailer_words"]
+    assert "call back" in r["instruction"] and "Do NOT promise" in r["instruction"]
+    assert not (tmp_path / "callbacks.jsonl").exists()                # no callback is booked for a complaint
+    assert "16 vachayi" in (tmp_path / "escalations.jsonl").read_text(encoding="utf-8")

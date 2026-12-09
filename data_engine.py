@@ -406,7 +406,8 @@ class DecisionEngine:
 
 
 ESCALATION_RULES = [
-    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT; acknowledge; no pushing (CS06)",
+    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT for a person to verify; acknowledge; "
+    "no callback promised; no pushing (CS06)",
     "Discount / scheme beyond billing price -> do not promise; log DISCOUNT_REQUEST for the sales rep (CS08)",
     "Retailer asks for a person -> log HUMAN_ESCALATION and offer a callback; never obstruct (CS10)",
     "Same item/quantity still unclear after asking twice -> log UNCLEAR_INPUT each time; the 2nd escalates (CS18)",
@@ -1079,9 +1080,14 @@ class CallSession:
             return {"ok": False, "error": "bad_type", "allowed": sorted(allowed)}
         rec = {"id": "ESC-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "type": t, "details": details,
+               # the retailer's own recent words, so the person checking it need not open the transcript
+               "retailer_words": self._retailer_words_since(max(0, self.user_turns - 3)),
                "at": datetime.now().isoformat(timespec="seconds")}
+        if t == "COMPLAINT":
+            rec["needs_human_verification"] = True  # a person checks it; no callback is booked (guru, 2026-12-09)
         instr = {
-            "COMPLAINT": "Acknowledge and apologise; say the team will follow up. Ask if they still want to order today; do not push.",
+            "COMPLAINT": "Acknowledge and apologise. Say you have noted it for the team to check. Do NOT promise a "
+                         "call back, a visit or a time. Ask if they still want to order today; do not push.",
             "HUMAN_ESCALATION": "Agree, offer a callback time from a sales representative (schedule_callback). Do not obstruct.",
             "DISCOUNT_REQUEST": "Say you cannot offer extra discount; the sales representative will be informed. Prices stay at billing price.",
             "MARKET_INSIGHT": "Thank them for the information. Do not force an order.",
