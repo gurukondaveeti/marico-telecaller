@@ -6,7 +6,7 @@ from datetime import datetime
 
 import pytest
 
-from data_engine import CallSession, DataStore, DecisionEngine
+from data_engine import CallSession, DataStore, DecisionEngine, value_weight
 
 
 @pytest.fixture
@@ -16,8 +16,8 @@ def store(tmp_path):
 
 def session(store, rid="R002", verify=True):
     s = CallSession(store, rid)
-    if verify:
-        s.call_tool("verify_retailer_identity", {"is_verified": True})
+    if verify:  # the identity gate itself is tested in test_identity_*; these tests drive tools directly
+        s.verified = True
     return s
 
 
@@ -53,6 +53,28 @@ def test_queue_excludes_dnc_and_respects_window(store):
     assert not ids & {"R001", "R025", "R082"}
     at_6pm = eng.call_queue(now=datetime(2026, 12, 7, 18, 0))
     assert at_6pm and all(r["Preferred_Calling_Window"] == "17:00-19:00" for r in at_6pm)
+
+
+def test_value_weight_blends_order_size_and_monthly_sales():
+    assert value_weight(200, 100, 300, 100) == 2.5       # average of 2.0 and 3.0
+    assert value_weight(100, 100, 100, 100) == 1.0       # the median retailer
+    assert value_weight(None, 100, 300, 100) == 3.0      # missing typical order -> monthly sales alone
+    assert value_weight(200, 100, None, 100) == 2.0      # missing monthly sales -> typical order alone
+    assert value_weight(None, 100, None, 100) == 1.0
+
+
+def test_queue_ranks_by_lateness_times_blended_value(store):
+    q = DecisionEngine(store).call_queue(respect_window=False)
+    assert [r["urgency"] for r in q] == sorted((r["urgency"] for r in q), reverse=True)
+    for r in q:
+        assert r["urgency"] == pytest.approx(r["lateness"] * r["value_weight"], abs=0.02)
+    # monthly sales now moves the order: make the last-ranked late retailer a very big outlet
+    late = [r for r in q if r["lateness"] > 0]
+    rid = late[-1]["Retailer_ID"]
+    store.db.execute("UPDATE Retailer_Master SET Estimated_Monthly_Sales_INR = 50000000 WHERE Retailer_ID = ?", (rid,))
+    q2 = DecisionEngine(store).call_queue(respect_window=False)
+    ids = [r["Retailer_ID"] for r in q2]
+    assert ids.index(rid) < [r["Retailer_ID"] for r in q].index(rid)
 
 
 def test_recommendations_in_stock_and_capped(store):
@@ -682,3 +704,129 @@ def test_yes_with_nothing_else_still_confirms(store):
     s, sku = _placed(store)
     s.note_user_turn("Sare andi, inkemi ledu, confirm cheyandi")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+
+
+def test_complaint_is_for_a_person_to_verify_with_the_retailers_words(tmp_path):
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R033")
+    s.note_user_turn("Avunandi, nene owner ni")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.note_user_turn("Poyina order lo 10 cheppanu, 16 vachayi")
+    r = s.call_tool("log_escalation_or_insight", {"type": "COMPLAINT", "details": "received 16 instead of 10"})
+    assert r["ok"] and r["needs_human_verification"] is True
+    assert "16 vachayi" in r["retailer_words"]
+    assert "call back" in r["instruction"] and "Do NOT promise" in r["instruction"]
+    assert not (tmp_path / "callbacks.jsonl").exists()                # no callback is booked for a complaint
+    assert "16 vachayi" in (tmp_path / "escalations.jsonl").read_text(encoding="utf-8")
+
+
+def test_identity_needs_the_retailers_own_yes_or_shop_name(tmp_path):
+    """CALL-7D3C044D: 'Pesuren' ('I'll talk') was taken as 'yes, this is Ganesh Traders'."""
+    from data_engine import CallSession, DataStore
+    store = DataStore(out_dir=tmp_path)
+    def answer(*said):
+        s = CallSession(store, "R011")
+        for t in said:
+            s.note_user_turn(t)
+        return s, s.call_tool("verify_retailer_identity", {"is_verified": True})
+    for said in [(), ("Hello?",), ("Pesuren",), ("ji",), ("okay, boliye",), ("Kaun bol rahe ho?",),
+                 ("Who is speaking?",), ("Owner nahi hai abhi",)]:
+        s, r = answer(*said)
+        assert r["ok"] is False and r["error"] == "identity_not_confirmed" and s.verified is not True, said
+        assert "recommendations" not in r                                   # no history leaks
+    for said in [("Haan ji, main hi hoon",), ("Avunandi",), ("అవునండి",), ("Yes, Ganesh Traders",),
+                 ("Ganesh here",), ("Pesuren", "aama")]:
+        s, r = answer(*said)
+        assert r["ok"] and s.verified is True, said
+    s, r = answer("Nahi, galat number")
+    r = s.call_tool("verify_retailer_identity", {"is_verified": False})   # a denial needs no proof
+    assert r["ok"] and r["verified"] is False
+
+
+def test_cancel_with_no_order_or_cart_records_nothing(tmp_path):
+    """CALL-DCCF8D4E: 'daanni aapu' (stop it) became a recorded cancellation with no order in the call."""
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R033")
+    s.verified = True
+    s.note_user_turn("daanni aapu")
+    r = s.call_tool("cancel_order", {})
+    assert r["ok"] and r["status"] == "nothing_to_cancel" and "never say" in r["instruction"]
+    s.note_user_turn("aapu")
+    assert s.call_tool("cancel_order", {"reason_category": "OTHER"})["status"] == "nothing_to_cancel"
+    assert s.pending_cancel is None and s.outcome is None
+    assert not (tmp_path / "cancellations.jsonl").exists()
+
+
+def test_spoken_readback_with_the_total_counts_no_second_readback(tmp_path):
+    """CALL-77235983: she read the order back from update_cart's reply, the retailer said yes, confirm was refused
+    (readback_required) and she read everything back again. A spoken read-back with the total now counts."""
+    from data_engine import CallSession, DataStore
+    def ready():
+        s = CallSession(DataStore(out_dir=tmp_path), "R002")
+        s.verified = True
+        s.note_user_turn("Set Wet deo 4 piece")
+        assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})["ok"]
+        return s
+    s = ready()
+    s.note_agent_text("Set Wet Deodorant 150 ml, 4 pieces, total 704 rupaye. Confirm kar doon?")
+    s.note_user_turn("Haan, confirm kar do")
+    r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    assert r["ok"] and s.order_id
+    assert "anything else" in r["instruction"] and "No goodbye" in r["instruction"]
+    # no total in what she said -> still needs the read-back
+    s = ready()
+    s.note_agent_text("Noted ji. Aur kuch chahiye?")
+    s.note_user_turn("Haan confirm")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
+    # read back, then the cart changed: the old read-back no longer counts
+    s = ready()
+    s.note_agent_text("4 pieces, total 704 rupaye. Confirm kar doon?")
+    s.note_user_turn("Nahi, 5 kar do")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 5, "unit": "piece", "action": "update"})["ok"]
+    s.note_user_turn("haan")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
+    # Indian digit grouping is understood
+    s = ready()
+    s.note_user_turn("10 piece kar do")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 10, "unit": "piece", "action": "update"})["ok"]
+    s.note_agent_text("Set Wet 10 pieces, total 1,760 rupaye. Confirm?")
+    s.note_user_turn("haan ji")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+
+
+def test_next_call_picks_up_a_call_that_dropped_with_an_open_cart(tmp_path):
+    """guru: if the call is cut and the retailer is called again, does Priya remember? Now yes (gated)."""
+    from data_engine import CallSession, DataStore, SAFE_LINES
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.verified = True
+    s.note_user_turn("Set Wet deo 4 piece")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})["ok"]
+    line = s.technical_failure("voice connection: 1006")
+    assert line == SAFE_LINES["Hindi"] and s.ended and s.outcome == "TECHNICAL_FAILURE_CALLBACK"
+    rec = s.close()
+    assert rec["open_cart"][0]["sku_id"] == "P015"
+    stock_before = store.stock("R002", "P015")
+    s2 = CallSession(store, "R002")
+    assert "previous_call" not in s2.brief["public"]                       # never before verification
+    s2.note_user_turn("Haan ji, main hi hoon")
+    v = s2.call_tool("verify_retailer_identity", {"is_verified": True})
+    assert v["previous_call"]["open_cart"] == [{"sku_id": "P015", "product": "Set Wet Deodorant 150 ml", "qty": 4}]
+    assert not s2.cart and store.stock("R002", "P015") == stock_before       # nothing ordered automatically
+    s2.close()
+    s3 = CallSession(store, "R002")                                         # that call ended normally
+    s3.note_user_turn("haan")
+    assert "previous_call" not in s3.call_tool("verify_retailer_identity", {"is_verified": True})
+
+
+def test_technical_failure_keeps_a_placed_order(tmp_path):
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.verified = True
+    s.note_user_turn("Set Wet deo 4 piece")
+    s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    s.call_tool("get_cart_summary")
+    s.note_user_turn("haan confirm")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    s.technical_failure("text model unavailable")
+    assert s.outcome == "ORDER_PLACED" and s.close()["open_cart"] == []

@@ -19,9 +19,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
+import random
 import sys
+import time
 from datetime import datetime
 from typing import Callable
 
@@ -31,6 +34,11 @@ from data_engine import (TOOL_SCHEMAS, CallSession, DataStore, DecisionEngine, a
 TEXT_MODEL = os.environ.get("GEMINI_TEXT_MODEL", "gemini-3.8-flash")
 LIVE_MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-4-live")
 MAX_TOOL_STEPS = 10
+# Reliability (guru, 2026-12-09: a "503 high demand" from Gemini crashed a text call; a request hung for 50 s).
+TEXT_FALLBACK_MODEL = os.environ.get("GEMINI_TEXT_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+MODEL_TIMEOUT_S = float(os.environ.get("GEMINI_TIMEOUT_S", "25"))
+RETRY_DELAYS_S = (1.0, 3.0)        # per model, after the first try; then the fallback model gets the same
+LIVE_CONNECT_RETRY_S = (2.0, 4.0)  # voice: connection attempts after the first
 MAX_CLAIM_CORRECTIONS = 3  # per call: stop re-prompting if the model keeps repeating a false claim
 KICKOFF = "[CALL CONNECTED. The phone was picked up and someone said: \"Hello?\"]"
 
@@ -77,7 +85,7 @@ on the phone. You sound like a real person who knows this shop, not an IVR. Toda
 RETAILER (safe to use before verification)
 - Shop: {b['retailer_name']}, {b['city']}
 - Preferred language: {b['language']}. Open in it.{opener_note}{tier_note}
-- Brands to mention in the opener: {brands}
+- Brands to mention once the two minutes are agreed (never in the opening line): {brands}
 
 LANGUAGE (most important rule, overrides every example below)
 - Every quoted phrase below gives only the MEANING. Say it fully in the retailer's current language. In Telugu,
@@ -100,12 +108,19 @@ LANGUAGE (most important rule, overrides every example below)
   and if neither works log LANGUAGE_MISMATCH and offer a callback from someone who speaks it.
 
 HOW A CALL GOES (flexible, not a script)
-1. Greet, say you are calling from Marico, and check you are speaking with someone from {b['retailer_name']}.
-   Then call verify_retailer_identity. If it is the wrong person, apologise and end; reveal nothing about the shop.
-2. Ask if they have two minutes. If busy, ask for a good time and call schedule_callback. Do not push.
-3. Replenishment: the verify tool returns their recommended lines (last quantity, suggested quantity). Mention the
-   one or two most relevant naturally (meaning: "last time you took 12 of the 500 ml..."), let them say what
-   they need.
+1. Your first line is ONLY: greeting, "Priya from Marico", and "Is this {b['retailer_name']}?". Nothing else: no
+   brands, no products, no two-minutes question. Stop and wait. Call verify_retailer_identity(true) only after
+   they say yes or say the shop's name ("Pesuren", "boliye", "hello", "okay" are not a yes; ask again). If they
+   switch language before answering, ask the same identity question again in their language, nothing more.
+   If it is the wrong person, apologise and end; reveal nothing about the shop.
+2. Only then, in a separate turn, ask if they have two minutes. If busy, ask for a good time and call
+   schedule_callback. Do not push.
+3. Replenishment: the verify tool returns their recommended lines (last quantity, suggested quantity). Mention ONE
+   product at a time naturally (meaning: "last time you took 12 of the 500 ml, how many this time?"), wait for the
+   answer, then the next one. Let them say what they need.
+   If the verify tool returns previous_call, the last call stopped before the order was confirmed (line dropped or
+   ended early). After the two minutes, apologise briefly for that and offer once to continue with its open items;
+   they must still say each quantity again. Never claim those items are already ordered.
 4. For every product they name, call search_sku_and_stock. If needs_clarification is true, ask which pack/variant
    (offer at most 3 options, mention the one they usually buy). Then call update_cart.
 5. If update_cart returns cross_sell_hint: once the retailer has finished their core items, make ONE short,
@@ -139,7 +154,8 @@ HARD RULES
 - A quantity change means update_cart with action "update" and the NEW TOTAL.
 - Out of stock or not enough stock -> say so honestly, give the available quantity from the tool, offer the
   alternative once, no pressure. If they want the remainder later, schedule_callback for a follow-up.
-- Complaint about a past order -> acknowledge, apologise, log COMPLAINT. Do not argue or ignore it.
+- Complaint about a past order -> acknowledge, apologise, log COMPLAINT and say it is noted for the team to check.
+  Never promise that someone will call back or visit, and never give a time. Do not argue or ignore it.
 - Wants a human / sales representative -> call log_escalation_or_insight(HUMAN_ESCALATION) the moment they ask,
   before anything else, then offer a callback. Never obstruct, and never promise when the representative will come.
 - Never add an item unless the retailer said the number. "Same as last time", "ek ya do" or a number you suggested
@@ -149,7 +165,11 @@ HARD RULES
 - "Don't call me again" -> set_do_not_call, apologise briefly, end.
 - Not interested / fully stocked -> respect it, close politely. If they mention competitor schemes or market news,
   log MARKET_INSIGHT.
-- Speak in short, natural phone sentences (1-2 at a time). One question at a time. Be respectful in their language.
+- Every reply: at most TWO short sentences and ONE question. One product per question; never list several products
+  or their whole history in one go. The read-back before confirming is the only longer reply. Be respectful in
+  their language.
+- Never describe the shop or the retailer ("a big store like yours", "busy shop") or say anything about them that a
+  tool or this brief did not give you.
 - You are a woman: always use feminine verb forms in Hindi/Hinglish ("main kar rahi hoon", "check kar leti hoon",
   "bol rahi hoon"), never "raha/leta", and the feminine/first-person forms of whatever language you are speaking.
 - TOOLS FIRST, THEN ONE REPLY. When you need a tool, call it straight away without saying anything first (no
@@ -205,13 +225,77 @@ def _function_declarations():
     return [types.Tool(function_declarations=decls)]
 
 
-def _client():
+def _client(live: bool = False):
     from google import genai
     if not (os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
             or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI")):
         sys.exit("Set GEMINI_API_KEY (or Vertex env vars) first.")
     # Live models (gemini-4-live) are served on v1beta; the SDK default (v1) returns HTTP 404 on connect.
-    return genai.Client(http_options={"api_version": os.environ.get("GEMINI_API_VERSION", "v1beta")})
+    opts: dict = {"api_version": os.environ.get("GEMINI_API_VERSION", "v1beta")}
+    if not live:  # text: a hard time limit per request, and our own retries only (generate_with_retry)
+        opts["timeout"] = int(MODEL_TIMEOUT_S * 1000)
+        opts["retry_options"] = {"attempts": 1}
+    return genai.Client(http_options=opts)
+
+
+class ModelUnavailable(RuntimeError):
+    """Gemini kept failing after retries and the fallback model: the call cannot continue."""
+
+
+_TRANSIENT = ("503", "unavailable", "429", "resource_exhausted", "rate limit", "overloaded", "high demand",
+              "timeout", "timed out", "deadline", "500", "502", "504", "internal", "connection", "temporarily",
+              "reset by peer", "eof", "1011", "1006")
+
+
+def transient_error(e: BaseException) -> bool:
+    """Worth retrying: overload, quota, timeouts, dropped connections. Not: bad request, bad key, bad schema."""
+    text = f"{type(e).__name__} {e}".lower()
+    return any(k in text for k in _TRANSIENT) or isinstance(e, (TimeoutError, ConnectionError))
+
+
+def generate_with_retry(client, model: str, contents, config, fallback: str | None = TEXT_FALLBACK_MODEL,
+                        delays: tuple | None = None, sleep: Callable[[float], None] = time.sleep,
+                        on_event: Callable[[str, dict], None] | None = None):
+    """generate_content with backoff (+ jitter) on transient errors, then the fallback model, then
+    ModelUnavailable. Non-transient errors (400, 403...) are raised at once: retrying cannot fix them."""
+    delays = RETRY_DELAYS_S if delays is None else delays
+    last: BaseException | None = None
+    for m in [model] + ([fallback] if fallback and fallback != model else []):
+        for i, d in enumerate((0.0,) + tuple(delays)):
+            if d:
+                sleep(d + random.uniform(0, d / 4))
+            try:
+                return client.models.generate_content(model=m, contents=contents, config=config)
+            except Exception as e:  # noqa: BLE001 - classified below
+                if not transient_error(e):
+                    raise
+                last = e
+                if on_event:
+                    on_event("retry", {"model": m, "attempt": i + 1, "error": f"{type(e).__name__}: {str(e)[:160]}"})
+    raise ModelUnavailable(f"{type(last).__name__}: {last}")
+
+
+@contextlib.asynccontextmanager
+async def _live_connect(client, model: str, config, on_event: Callable[[str, dict], None]):
+    """client.aio.live.connect with retries on a transient failure while connecting."""
+    for i in range(len(LIVE_CONNECT_RETRY_S) + 1):
+        cm = client.aio.live.connect(model=model, config=config)
+        try:
+            live = await cm.__aenter__()
+        except Exception as e:  # noqa: BLE001
+            if i == len(LIVE_CONNECT_RETRY_S) or not transient_error(e):
+                raise
+            on_event("retry", {"model": model, "attempt": i + 1, "error": f"{type(e).__name__}: {str(e)[:160]}"})
+            await asyncio.sleep(LIVE_CONNECT_RETRY_S[i])
+            continue
+        try:
+            yield live
+        except BaseException:
+            if not await cm.__aexit__(*sys.exc_info()):
+                raise
+        else:
+            await cm.__aexit__(None, None, None)
+        return
 
 
 EventFn = Callable[[str, dict], None]
@@ -619,11 +703,21 @@ class TextAgent:
                 model_text = hn + " " + model_text
             if (cn := confirm_note(self.session, retailer_text)):
                 model_text = cn + " " + model_text
-        reply = self._run(model_text)
+        try:
+            reply = self._run(model_text)
+        except ModelUnavailable as e:  # never a traceback for the retailer: apologise, book a callback, end
+            reply = self.session.technical_failure(f"text model unavailable: {e}")
+            self.on_event("error", {"message": f"Model unavailable after retries and fallback; callback booked. {e}"})
+            self.session.note_agent_text(reply)
+            self.on_event("agent_transcript", {"text": reply})
+            return reply
         fix = self.session.check_agent_claims(reply) if reply else None
         if fix and len(self.session.claim_corrections) <= MAX_CLAIM_CORRECTIONS:
             self.on_event("correction", {"note": fix})
-            reply = (reply + " " + self._run(fix)).strip()
+            try:
+                reply = (reply + " " + self._run(fix)).strip()
+            except ModelUnavailable:
+                pass  # the false claim stays uncorrected in words; the order state itself is unchanged
         if (ln := hindi_leak_note(self.session, reply)):  # applies to her next turn
             self.on_event("correction", {"note": ln})
             self.history.append(self.types.Content(role="user", parts=[self.types.Part(text=ln)]))
@@ -642,7 +736,7 @@ class TextAgent:
         steps: list[tuple[str, bool]] = []
         step_index: list[int] = []  # history index of each step's model content
         for _ in range(MAX_TOOL_STEPS):
-            resp = self.client.models.generate_content(model=self.model, contents=self.history, config=self.config)
+            resp = generate_with_retry(self.client, self.model, self.history, self.config, on_event=self.on_event)
             cand = resp.candidates[0] if resp.candidates else None
             content = cand.content if cand and cand.content else t.Content(role="model", parts=[])
             self.history.append(content)
@@ -671,6 +765,33 @@ class TextAgent:
         return reply
 
 
+def run_text(rid: str, model: str) -> None:
+    store = DataStore()
+    session = CallSession(store, rid)
+    print(f"── Text call to {rid} {session.brief['public']['retailer_name']} "
+          f"({session.brief['public']['language']}) via {model}. Type /quit to hang up.\n")
+    agent = TextAgent(session, model=model, on_event=console_events)
+    try:
+        agent.opening()
+        while not session.ended:
+            try:
+                line = input("Retailer: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not line:
+                continue
+            if line in {"/quit", "/hangup"}:
+                break
+            agent.respond(line)
+            if session.outcome and not session.ended:
+                print("    (call outcome so far: " + session.outcome + ". Keep talking, or /quit to hang up.)")
+    finally:  # the call is always logged, even on Ctrl+C or an API error
+        print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Voice mode (Gemini Live)
+# ─────────────────────────────────────────────────────────────────────────────
 async def run_voice(rid: str, model: str, on_event: EventFn = console_events, session: CallSession | None = None,
                     stop: asyncio.Event | None = None) -> dict:
     """Voice call over Gemini Live. on_event receives transcript / tool / guard events (console or the demo UI);
@@ -679,7 +800,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
     from google.genai import types
 
     session = session or CallSession(DataStore(), rid)
-    client = _client()
+    client = _client(live=True)
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
         system_instruction=build_system_prompt(session),
@@ -704,7 +825,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
         loop.call_soon_threadsafe(mic_q.put_nowait, data)
 
     try:
-        async with client.aio.live.connect(model=model, config=config) as live:
+        async with _live_connect(client, model, config, on_event) as live:
             await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=KICKOFF)]),
                                            turn_complete=True)
 
@@ -872,8 +993,19 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                         done.set()
 
             tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
+            failed: list[BaseException] = []
+
+            def _task_done(t: asyncio.Task) -> None:  # a dropped connection or a dead sound card ends the call
+                if not t.cancelled() and t.exception() is not None:
+                    failed.append(t.exception())
+                    done.set()
+
+            for t in tasks:
+                t.add_done_callback(_task_done)
             try:
                 await done.wait()
+                if failed:
+                    raise failed[0]
                 if gates and gates[0].fallback:  # the call ended right after a dropped reply (e.g. goodbye + end_call)
                     audio, text = gates[0].fallback
                     gates[0].fallback = None
@@ -890,6 +1022,11 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
             finally:
                 for t in tasks:
                     t.cancel()
+    except Exception as e:  # noqa: BLE001 - could not connect, or the connection dropped mid-call
+        if not session.ended:
+            session.technical_failure(f"voice connection: {type(e).__name__}: {str(e)[:200]}")
+        on_event("error", {"message": f"Voice call failed ({type(e).__name__}: {str(e)[:160]}). A callback is booked "
+                                      "and the call is logged."})
     finally:  # always log the call, including Ctrl+C hang-ups
         rec = session.close()
         on_event("call_ended", rec)

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import threading
 import time
@@ -72,7 +73,10 @@ class Console:
         self.text_model, self.live_model = text_model, live_model
         self.lock = threading.Lock()
         self.events: list[dict] = []
-        self.seq = 0  # never reset: the page asks for events after the last seq it saw, across calls
+        # Event numbers keep counting across calls. They used to restart at 1 for every call while the open page
+        # kept asking for "events after <last number of the previous call>", so the second call's transcript did
+        # not show until it had more events than the first call (guru, 2026-12-09).
+        self._seq = itertools.count(1)
         self.session: CallSession | None = None
         self.agent: TextAgent | None = None
         self.mode: str | None = None
@@ -81,8 +85,7 @@ class Console:
 
     # ── events ──────────────────────────────────────────────────────────────
     def emit(self, kind: str, data: dict) -> None:
-        self.seq += 1
-        ev = {"seq": self.seq, "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
+        ev = {"seq": next(self._seq), "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
         if self.session is not None:
             ev["state"] = self.snapshot_state()
         self.events.append(ev)
@@ -125,7 +128,10 @@ class Console:
         client = self.client_factory() if self.client_factory else None
         self.agent = TextAgent(self.session, client=client, model=self.text_model, on_event=self.emit)
         with self.lock:
-            return self.agent.opening()
+            reply = self.agent.opening()
+        if self.session.ended:  # e.g. the model was unavailable: apology shown, callback booked
+            self.emit("call_ended", self.session.close())
+        return reply
 
     def say(self, text: str) -> str:
         if not self._busy() or self.mode != "text" or self.agent is None:
@@ -151,7 +157,7 @@ class Console:
     def queue(self, respect_window: bool) -> list[dict]:
         rows = self.engine.call_queue(respect_window=respect_window)
         keep = ("Retailer_ID", "Retailer_Name", "City", "Retailer_Segment", "Preferred_Language",
-                "Preferred_Calling_Window", "lateness", "urgency", "in_window")
+                "Preferred_Calling_Window", "lateness", "value_weight", "urgency", "in_window")
         return [{k: r.get(k) for k in keep} for r in rows]
 
     def retailer(self, rid: str) -> dict:
@@ -341,7 +347,7 @@ const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&g
 async function api(p,o){const r=await fetch(p,o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.statusText);return j}
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});
 async function loadQueue(){const q=await api("/api/queue?respect_window="+$("win").checked);
- $("queue").innerHTML=q.length?q.map(r=>`<div class="q ${r.Retailer_ID===sel?"sel":""}" data-id="${r.Retailer_ID}"><div class="n">${esc(r.Retailer_Name)} <span class="m">${r.Retailer_ID}</span></div><div class="u" title="urgency = days since last order ÷ purchase frequency × value weight">${r.urgency}</div><div class="m">${esc(r.City)} · ${esc(r.Preferred_Language)} · ${esc(r.Preferred_Calling_Window)}</div><div class="m">${esc(r.Retailer_Segment)}</div></div>`).join(""):'<div class="empty">No retailer is in their calling window right now.</div>';
+ $("queue").innerHTML=q.length?q.map(r=>`<div class="q ${r.Retailer_ID===sel?"sel":""}" data-id="${r.Retailer_ID}"><div class="n">${esc(r.Retailer_Name)} <span class="m">${r.Retailer_ID}</span></div><div class="u" title="urgency = lateness ${r.lateness} (days since last order ÷ purchase frequency) × value weight ${r.value_weight} (average of typical order and monthly sales, each vs the median)">${r.urgency}</div><div class="m">${esc(r.City)} · ${esc(r.Preferred_Language)} · ${esc(r.Preferred_Calling_Window)}</div><div class="m">${esc(r.Retailer_Segment)}</div></div>`).join(""):'<div class="empty">No retailer is in their calling window right now.</div>';
  document.querySelectorAll(".q").forEach(e=>e.onclick=()=>pick(e.dataset.id))}
 async function pick(id){sel=id;loadQueue();const d=await api("/api/retailer/"+id);const p=d.brief.public,g=d.brief.gated;
  const recs=g.recommendations.map(r=>`<tr><td>${esc(r.product)}</td><td class="r">${r.last_qty}</td><td class="r"><b>${r.suggested_qty}</b></td><td class="r">${r.available_stock}</td><td class="r">${inr(r.unit_price_inr)}</td></tr>`).join("");
@@ -375,6 +381,7 @@ async function poll(){try{const r=await api("/api/events?after="+after);for(cons
   else if(e.kind==="held_back")addSys("Held back, not played to the retailer: "+e.data.text);
   else if(e.kind==="call_started"){$("transcript").innerHTML="";$("tools").innerHTML="";addSys(`Call started (${d.mode}, ${d.model})`)}
   else if(e.kind==="call_ended"){addSys(`Call ended: ${d.outcome||""}${d.order_id?" · "+d.order_id:""}`);refreshSide()}
+  else if(e.kind==="retry")addSys(`Gemini busy (${d.error}), retrying ${d.model}, attempt ${d.attempt}`,"warn")
   else if(e.kind==="error")addSys(d.message,"bad")}
  renderState(r.state)}catch(err){}setTimeout(poll,700)}
 async function refreshSide(){const k=await api("/api/kpis");

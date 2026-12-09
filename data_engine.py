@@ -283,6 +283,23 @@ def _parse_window(w: str) -> tuple[time, time] | None:
     return time(a, b), time(c, d)
 
 
+def _median(values) -> float:
+    vals = sorted(v for v in values if v)
+    return vals[len(vals) // 2] if vals else 0
+
+
+def value_weight(order_value, order_median, monthly_sales, sales_median) -> float:
+    """How valuable a retailer is, relative to the median retailer (1.0 = median).
+    Blends the typical order (what this call can win) with estimated monthly sales (how big the
+    outlet is). Either figure missing -> the other alone; both missing -> 1.0."""
+    parts = []
+    if order_value and order_median:
+        parts.append(order_value / order_median)
+    if monthly_sales and sales_median:
+        parts.append(monthly_sales / sales_median)
+    return sum(parts) / len(parts) if parts else 1.0
+
+
 class DecisionEngine:
     def __init__(self, store: DataStore):
         self.s = store
@@ -291,17 +308,20 @@ class DecisionEngine:
     def call_queue(self, now: datetime | None = None, respect_window: bool = True) -> list[dict]:
         """Callable retailers, most urgent first.
         urgency = (days since last order of anything / Purchase_Frequency_Days) x value weight,
-        value weight = Typical_Order_Value / median typical order value (so bigger outlets rank higher
-        at equal lateness). DNC retailers are never returned."""
+        value weight = average of (Typical_Order_Value / its median) and (Estimated_Monthly_Sales / its
+        median): the order at stake on this call and the size of the outlet's business, so bigger
+        outlets rank higher at equal lateness. A missing figure falls back to the other one.
+        DNC retailers are never returned."""
         now = now or datetime.now()
         rows = self.s.all("""SELECT r.Retailer_ID, r.Retailer_Name, r.City, r.Retailer_Segment,
-                                    p.Preferred_Calling_Window, p.Preferred_Language, p.Purchase_Frequency_Days,
+                                    r.Estimated_Monthly_Sales_INR, p.Preferred_Calling_Window,
+                                    p.Preferred_Language, p.Purchase_Frequency_Days,
                                     p.Typical_Order_Value_INR, p.Do_Not_Call_Flag,
                                     (SELECT MIN(Days_Since_Last_Order) FROM Purchase_History h
                                      WHERE h.Retailer_ID = r.Retailer_ID) AS days_since_any
                              FROM Retailer_Master r JOIN Retailer_Preferences p USING(Retailer_ID)""")
-        vals = sorted(r["Typical_Order_Value_INR"] or 0 for r in rows)
-        median = vals[len(vals) // 2] or 1
+        order_median = _median(r["Typical_Order_Value_INR"] for r in rows)
+        sales_median = _median(r["Estimated_Monthly_Sales_INR"] for r in rows)
         out = []
         for r in rows:
             if str(r["Do_Not_Call_Flag"]).strip().lower() == "yes":
@@ -312,9 +332,10 @@ class DecisionEngine:
                 continue
             freq = r["Purchase_Frequency_Days"] or 30
             lateness = (r["days_since_any"] or 0) / freq
-            weight = (r["Typical_Order_Value_INR"] or median) / median
+            weight = value_weight(r["Typical_Order_Value_INR"], order_median,
+                                  r["Estimated_Monthly_Sales_INR"], sales_median)
             out.append({**r, "in_window": in_window, "lateness": round(lateness, 2),
-                        "urgency": round(lateness * weight, 3)})
+                        "value_weight": round(weight, 2), "urgency": round(lateness * weight, 3)})
         return sorted(out, key=lambda x: x["urgency"], reverse=True)
 
     # What & how much --------------------------------------------------------
@@ -378,6 +399,34 @@ class DecisionEngine:
         return None
 
     # Brief -----------------------------------------------------------------
+    RESUME_OUTCOMES = {"TECHNICAL_FAILURE_CALLBACK", "ABANDONED_WITH_CART"}
+
+    def last_call(self, rid: str, within_days: int = 3) -> dict | None:
+        """The retailer's latest call if it ended before finishing (connection/model failure, or hung up with an
+        unconfirmed cart) in the last few days, so the next call can pick up where it stopped. Gated: told to the
+        agent only after identity is verified."""
+        path = self.s.out_dir / "call_log.jsonl"
+        if not path.exists():
+            return None
+        last = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("retailer_id") == rid:
+                last = rec
+        if not last or last.get("outcome") not in self.RESUME_OUTCOMES:
+            return None
+        try:
+            ended = datetime.fromisoformat(str(last.get("ended_at")))
+        except ValueError:
+            return None
+        if (datetime.now() - ended).days >= within_days:
+            return None
+        return {"call_id": last["call_id"], "ended_at": last["ended_at"], "outcome": last["outcome"],
+                "open_cart": [{k: l.get(k) for k in ("sku_id", "product", "qty")} for l in last.get("open_cart") or []]}
+
     def build_brief(self, rid: str) -> dict:
         """Pre-call brief. 'public' is safe to say before identity is verified; 'gated' is released to
         the agent only by verify_retailer_identity(True) (CS15)."""
@@ -400,13 +449,32 @@ class DecisionEngine:
                 "typical_order_value_inr": r.get("Typical_Order_Value_INR"),
                 "purchase_frequency_days": r.get("Purchase_Frequency_Days"),
                 "recommendations": self.recommendations(rid),
+                "previous_call": self.last_call(rid),
             },
             "escalation_rules": ESCALATION_RULES,
         }
 
 
+# Said (text) or shown when the model or the connection fails beyond retries (CallSession.technical_failure).
+SAFE_LINES = {
+    "English": "Sorry, we have a technical problem on our side. We will call you back shortly. Thank you.",
+    "Hindi": "Maaf kijiye, hamari taraf technical problem aa gayi hai. Hum aapko thodi der mein dobara call karenge. "
+             "Dhanyavaad.",
+    "Telugu": "Kshaminchandi andi, maa vaipu technical samasya vachindi. Konchem sepatlo malli call chestamu. "
+              "Dhanyavaadalu.",
+    "Tamil": "Mannikkavum, engal pakkam technical prachanai. Konjam neram kazhithu thirumbi azhaikkirom. Nandri.",
+    "Kannada": "Kshamisi, nammalli technical samasye aagide. Swalpa hottinalli matte call maadteevi. Dhanyavaadagalu.",
+    "Marathi": "Maaf kara, aamchya baajune technical adchan aali aahe. Aamhi thodya velaat parat call karu. Dhanyavaad.",
+    "Gujarati": "Maaf karjo, amari baju technical takleef aavi chhe. Ame thodi vaar ma pacho call karishu. Aabhar.",
+    "Bengali": "Dukkhito, amader dike ekta technical somossa hoyeche. Amra kichukkhoner moddhe abar phone korbo. "
+               "Dhonnobad.",
+    "Malayalam": "Kshamikkanam, njangalude bhagathu technical prashnam undu. Kurachu kazhinju thirichu vilikkam. "
+                 "Nanni.",
+}
+
 ESCALATION_RULES = [
-    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT; acknowledge; no pushing (CS06)",
+    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT for a person to verify; acknowledge; "
+    "no callback promised; no pushing (CS06)",
     "Discount / scheme beyond billing price -> do not promise; log DISCOUNT_REQUEST for the sales rep (CS08)",
     "Retailer asks for a person -> log HUMAN_ESCALATION and offer a callback; never obstruct (CS10)",
     "Same item/quantity still unclear after asking twice -> log UNCLEAR_INPUT each time; the 2nd escalates (CS18)",
@@ -426,6 +494,7 @@ class CallSession:
     verified: bool | None = None
     cart: dict[str, int] = field(default_factory=dict)
     cart_version: int = 0
+    cart_changed_at: int = 0  # len(agent_texts) at the latest cart change: a spoken read-back must come after it
     summary_version: int = -1
     unclear_count: int = 0
     cross_sell_offered: bool = False
@@ -449,6 +518,7 @@ class CallSession:
     reply_timing: list = field(default_factory=list)  # voice: how long each reply was held before playing (ms)
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
+    technical_failure_reason: str | None = None  # set when Gemini / the connection failed and a callback was booked
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
@@ -585,8 +655,32 @@ class CallSession:
         return out
 
     # ── Tool 1 ──────────────────────────────────────────────────────────────
+    def identity_confirmed(self) -> bool:
+        """The retailer's own words say yes / it's me / the shop name. Seen live (CALL-7D3C044D): 'Pesuren' ('I'll
+        talk') was taken as identity confirmation; 'Hello?', 'ji' or 'okay' are not confirmation either."""
+        words = " ".join(t for _, t in self.user_texts if t.strip()).lower()
+        if not words:
+            return False
+        toks = set(_qty_tokens(words))
+        if toks & _ID_YES:
+            return True
+        if toks & _NO:  # "owner nahi hai", "illa": no yes, so the shop name or "owner" alone does not count
+            return False
+        if any(p in words for p in _ID_PHRASES):
+            return True
+        name = self.brief["public"]["retailer_name"].lower()
+        own = {w for w in _qty_tokens(name) if len(w) >= 3 and w not in _GENERIC_SHOP_WORDS}
+        return bool(own & toks)
+
     def verify_retailer_identity(self, is_verified: bool) -> dict:
-        """CS15 privacy gate."""
+        """CS15 privacy gate. A 'yes' only counts when the retailer's own words confirm it (identity_confirmed)."""
+        if is_verified and not self.identity_confirmed():
+            shop = self.brief["public"]["retailer_name"]
+            return {"ok": False, "error": "identity_not_confirmed",
+                    "retailer_said": self._retailer_words_since(0)[:200],
+                    "message": f"The person has not confirmed this is {shop}. Ask only that, naturally, in their "
+                               f"language (meaning: 'Is this {shop}?'), then stop and wait for a yes or the shop "
+                               "name. Do not mention orders, products or the two minutes yet."}
         if not is_verified:
             self.verified = False
             self._finish("WRONG_PERSON")
@@ -595,7 +689,8 @@ class CallSession:
                                    "purchase history, orders or business details."}
         self.verified = True
         g = self.brief["gated"]
-        return {"ok": True, "verified": True, "recommendations": g["recommendations"],
+        prev = {"previous_call": g["previous_call"]} if g.get("previous_call") else {}
+        return {"ok": True, "verified": True, "recommendations": g["recommendations"], **prev,
                 "typical_order_value_inr": g["typical_order_value_inr"],
                 "instruction": "Ask permission for 2 minutes, then discuss replenishment using these lines. "
                                "Quote last quantities from the data, never invent them."}
@@ -696,6 +791,7 @@ class CallSession:
             if sku_id in self.cart:
                 del self.cart[sku_id]
                 self.cart_version += 1
+                self.cart_changed_at = len(self.agent_texts)
                 self._mark_amending()
             return {"ok": True, "cart": self._cart_lines(), **self._amend_note()}
         if action not in {"add", "update"}:
@@ -754,6 +850,7 @@ class CallSession:
         self.cart[sku_id] = n
         self.unclear_qty_streak = 0
         self.cart_version += 1
+        self.cart_changed_at = len(self.agent_texts)
         self._mark_amending()
         res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines(), **self._amend_note()}
         # Cross-sell is revealed only once the core order has started, and only once.
@@ -791,6 +888,18 @@ class CallSession:
                                "say yes, call confirm_and_submit_order: only that saves the change. Never say the "
                                "order is updated before it returns ok. Until then the original order stands."}
 
+    def _spoken_readback_turn(self) -> int | None:
+        """Turn of Priya's latest line, spoken after the latest cart change, that says the cart total and asks
+        (a question). None if she has not read the current cart back aloud."""
+        total = self._cart_lines()["total_value_inr"]
+        if not self.cart or total <= 0:
+            return None
+        for turn, text in reversed(self.agent_texts[self.cart_changed_at:]):
+            said = {float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", text)} | spoken_numbers(text)
+            if round(total, 2) in {round(v, 2) for v in said} and "?" in text:
+                return turn
+        return None
+
     def awaiting_confirmation(self) -> bool:
         """The latest cart (new order or a change to a placed one) has been read back and only needs a yes."""
         return bool(self.cart) and self.summary_version == self.cart_version and (self.amending or not self.order_id)
@@ -824,6 +933,11 @@ class CallSession:
             return {"ok": False, "error": "empty_cart",
                     "message": "Nothing to confirm." + (" If they want nothing at all, that is cancel_order."
                                                         if self.order_id else "")}
+        if self.summary_version != self.cart_version and (turn := self._spoken_readback_turn()) is not None:
+            # Seen live (CALL-77235983): she read the order back from update_cart's reply, the retailer said yes,
+            # confirm was refused, she called get_cart_summary and read the whole order back a second time. A
+            # read-back she actually spoke after the latest change, with the cart total in it, counts.
+            self.summary_version, self.readback_turn = self.cart_version, turn
         if self.summary_version != self.cart_version:
             return {"ok": False, "error": "readback_required",
                     "message": "The cart changed after the last read-back (or was never read back). Call "
@@ -869,7 +983,9 @@ class CallSession:
         self.placed_order = order
         self.outcome = "ORDER_PLACED"  # call stays open: the retailer can still cancel before hanging up
         return {"ok": True, "order_id": self.order_id, "total_value_inr": c["total_value_inr"],
-                "file": str(path), "instruction": "Thank the retailer and close."}
+                "file": str(path), "instruction": "Say in one short line that the order is placed, then ask if they "
+                                                  "need anything else. No goodbye yet: end_call only after they "
+                                                  "answer."}
 
     def _save_amendment(self) -> dict:
         """Re-confirmation of a changed placed order: same order_id, stock moved by the difference only."""
@@ -952,6 +1068,13 @@ class CallSession:
         so an order the retailer asked to cancel never silently goes to the distributor."""
         if (e := self._need_verified()):
             return e
+        if not self.order_id and not self.cart and not self.pending_cancel:
+            # Seen live (CALL-DCCF8D4E): "stop it" was taken as a cancel with no order in the call, and Priya then
+            # said "the order is cancelled". Nothing exists to cancel, so nothing is recorded.
+            return {"ok": True, "status": "nothing_to_cancel", "order_status": self._order_status(),
+                    "instruction": "There is no order or cart in this call, so nothing was cancelled: never say "
+                                   "anything was cancelled. Ask briefly what they mean: end the call, or a problem "
+                                   "with an earlier order (then log COMPLAINT)."}
         if retailer_changed_mind:
             if not self.pending_cancel:
                 return {"ok": True, "status": "nothing_pending", "order_status": self._order_status()}
@@ -1020,11 +1143,13 @@ class CallSession:
             self.amending = False
             self.cart.clear()
             self.cart_version += 1
+            self.cart_changed_at = len(self.agent_texts)
         elif self.cart:
             rec.update({"stage": "BEFORE_CONFIRMATION", "value_lost_inr": self._cart_lines()["total_value_inr"],
                         "lines": [{"sku_id": s, "qty": q} for s, q in self.cart.items()]})
             self.cart.clear()
             self.cart_version += 1
+            self.cart_changed_at = len(self.agent_texts)
             self.outcome = "CANCELLED_BEFORE_CONFIRM"
         else:
             rec["stage"] = "NO_ORDER_IN_CALL"
@@ -1036,7 +1161,7 @@ class CallSession:
                                      "if they want a different order instead, take it fresh and confirm it as usual.",
                "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
                "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
-                                   "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
+                                   "complaint (log COMPLAINT) and say it is noted for the team to check."}[rec["stage"]]
         if improvement.strip() or auto:
             instr = ("Now confirm in one line that it is cancelled and thank them for the feedback. If they want a "
                      "different order instead, take it now. If you promise a callback, call schedule_callback. Never "
@@ -1079,9 +1204,14 @@ class CallSession:
             return {"ok": False, "error": "bad_type", "allowed": sorted(allowed)}
         rec = {"id": "ESC-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "type": t, "details": details,
+               # the retailer's own recent words, so the person checking it need not open the transcript
+               "retailer_words": self._retailer_words_since(max(0, self.user_turns - 3)),
                "at": datetime.now().isoformat(timespec="seconds")}
+        if t == "COMPLAINT":
+            rec["needs_human_verification"] = True  # a person checks it; no callback is booked (guru, 2026-12-09)
         instr = {
-            "COMPLAINT": "Acknowledge and apologise; say the team will follow up. Ask if they still want to order today; do not push.",
+            "COMPLAINT": "Acknowledge and apologise. Say you have noted it for the team to check. Do NOT promise a "
+                         "call back, a visit or a time. Ask if they still want to order today; do not push.",
             "HUMAN_ESCALATION": "Agree, offer a callback time from a sales representative (schedule_callback). Do not obstruct.",
             "DISCOUNT_REQUEST": "Say you cannot offer extra discount; the sales representative will be informed. Prices stay at billing price.",
             "MARKET_INSIGHT": "Thank them for the information. Do not force an order.",
@@ -1177,6 +1307,26 @@ class CallSession:
         """Retailer words asking for a person / sales rep in this call ('' if none)."""
         return " | ".join(t for _, t in self.user_texts if t and asks_for_human(t))
 
+    def technical_failure(self, reason: str) -> str:
+        """Gemini or the voice connection failed beyond retries. Books a callback (with any unconfirmed cart, so the
+        next call can pick it up), ends the call and returns the apology line to say/show in the call's language.
+        A placed order stays placed. Called by the runtime, never by the model."""
+        if self.technical_failure_reason is None:
+            self.technical_failure_reason = reason
+            open_cart = self._cart_lines()["lines"] if self.cart and not self.order_id else []
+            self.store.append_jsonl("callbacks", {
+                "callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+                "retailer_id": self.retailer_id, "preferred_time": "as soon as possible (system retry)",
+                "reason": "TECHNICAL_FAILURE: " + reason[:200], "language": self.language, "auto_logged": True,
+                "open_cart": open_cart, "order_id": self.order_id,
+                "created_at": datetime.now().isoformat(timespec="seconds")})
+            if self.outcome != "ORDER_PLACED":
+                self.outcome = "TECHNICAL_FAILURE_CALLBACK"
+            self.end_reason = "technical failure: " + reason[:120]
+            self.ended = True
+        lang = self.language or self.brief["public"]["language"]
+        return SAFE_LINES.get(lang, SAFE_LINES["English"])
+
     def close(self, outcome: str | None = None) -> dict:
         """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
         if self._logged:
@@ -1212,7 +1362,10 @@ class CallSession:
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations,
-               "held_back_replies": self.held_back, "reply_timing": self.reply_timing}
+               "held_back_replies": self.held_back, "reply_timing": self.reply_timing,
+               "technical_failure": self.technical_failure_reason,
+               # what was still open, so the next call to this retailer can pick it up (DecisionEngine.last_call)
+               "open_cart": self._cart_lines()["lines"] if self.cart and not self.order_id else []}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
@@ -1281,6 +1434,18 @@ _YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sa
         "beku", "kodi", "kalisi", "haaki", "ಬೇಕು", "ಕೊಡಿ", "ಕಳಿಸಿ"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই",
        "vaddu", "vaddandi", "ledu", "kavaledu", "venda", "vendam", "beda", "వద్దండి", "కావాలేదు", "வேண்டாம்"}
+
+
+# Identity answers (verify_retailer_identity). Stricter than _YES: "ji", "ok", "theek", "sare" or "kavali" alone do
+# not confirm WHO is speaking.
+_ID_YES = {"haan", "han", "haa", "ha", "hanji", "haanji", "yes", "yeah", "yep", "yup", "bilkul", "avunu", "avunandi",
+           "avnu", "aama", "aamam", "aam", "houdu", "hoy", "hoi", "हाँ", "हां", "होय", "అవును",
+           "అవునండి", "ಹೌದು", "ஆமா", "ஆமாம்", "ஆம்", "হ্যাঁ", "হয়", "হয়", "હા", "ହଁ", "അതെ", "ശരിയാണ്"}
+_ID_PHRASES = ("main hi", "main hoon", "mai hi", "owner", "malik", "maalik", "मालिक", "मैं ही", "nene",
+               "naan thaan", "naane", "naanu", "yajamani", "నేనే", "ఓనర్", "நான் தான்", "ನಾನೇ", "this is the shop")
+_GENERIC_SHOP_WORDS = {"store", "stores", "shop", "traders", "trader", "general", "kirana", "provisions", "provision",
+                       "mart", "supermarket", "super", "market", "enterprises", "agencies", "and", "the", "sons",
+                       "brothers", "bros", "retail", "centre", "center", "emporium", "bhandar", "dukaan", "new"}
 
 
 def _qty_tokens(text: str) -> list[str]:

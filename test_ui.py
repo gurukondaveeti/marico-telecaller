@@ -94,13 +94,35 @@ def test_dnc_and_unknown_are_refused(tmp_path):
     assert c.post("/api/call/hangup").status_code == 409
 
 
-def test_model_error_is_shown_and_call_can_end(tmp_path):
+def test_model_error_is_shown_and_call_can_end(tmp_path, monkeypatch):
+    """Gemini busy (429/503) beyond retries and the fallback model: no error page. The retailer gets the apology
+    line, a callback is booked, the call is logged; the console shows the retries and the failure."""
+    import voice_agent
+    monkeypatch.setattr(voice_agent, "RETRY_DELAYS_S", (0.0,))
     c = _app(tmp_path, boom=True)
     r = c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
-    assert r.status_code == 502 and "429" in r.json()["detail"]
+    assert r.status_code == 200 and "technical problem" in r.json()["reply"]
     ev = c.get("/api/events").json()["events"]
+    assert sum(e["kind"] == "retry" for e in ev) == 4                       # 2 tries x (main + fallback model)
     assert any(e["kind"] == "error" and "429" in e["data"]["message"] for e in ev)
-    assert c.post("/api/call/hangup").json()["outcome"] == "NO_ORDER"
+    ended = [e for e in ev if e["kind"] == "call_ended"]
+    assert ended and ended[0]["data"]["outcome"] == "TECHNICAL_FAILURE_CALLBACK"
+    assert "TECHNICAL_FAILURE" in (tmp_path / "callbacks.jsonl").read_text(encoding="utf-8")
+
+
+def test_bad_request_is_not_retried(tmp_path):
+    from voice_agent import generate_with_retry
+
+    class Bad:
+        class models:
+            calls = 0
+            @staticmethod
+            def generate_content(**kw):
+                Bad.models.calls += 1
+                raise ValueError("400 INVALID_ARGUMENT: bad schema")
+    with pytest.raises(ValueError):
+        generate_with_retry(Bad(), "m", [], None, delays=(0.0,))
+    assert Bad.models.calls == 1
 
 
 def test_broken_output_files_do_not_break_the_page(tmp_path):
@@ -131,24 +153,19 @@ def test_priya_can_end_a_text_call(tmp_path):
     assert c.post("/api/call/say", json={"text": "hello?"}).status_code == 409
 
 
-def test_second_call_transcript_reaches_the_page(tmp_path):
-    """Bug seen 2026-12-09: after one call ended and a call to another retailer started, the page showed no
-    transcript. Each call restarted seq at 1 while the page kept asking for events after the old call's last seq."""
-    script = [
-        _resp(types.Part(text="Namaste! Main Marico se Priya bol rahi hoon. Kya Modern Kirana Store se baat ho rahi hai?")),
-        _resp(fc("verify_retailer_identity", is_verified=True)),
-        _resp(types.Part(text="Dhanyavaad ji. Do minute hai?")),
-        _resp(fc("end_call", reason="retailer is busy and said bye")),
-        _resp(types.Part(text="Theek hai ji, namaste!")),
-    ]
+def test_second_call_transcript_reaches_an_open_page(tmp_path):
+    """guru 2026-12-09: after one call ended and a call to another retailer started, the page showed no transcript
+    (event numbers restarted at 1 while the page asked for events after the first call's last number)."""
+    script = [_resp(types.Part(text="Namaste! Kya Modern Kirana Store se baat ho rahi hai?")),
+              _resp(types.Part(text="Theek hai ji, dhanyavaad.")),
+              _resp(types.Part(text="Namaste! Kya Friends Provisions se baat ho rahi hai?"))]
     c = _app(tmp_path, script)
     c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
-    c.post("/api/call/say", json={"text": "Haan main hi hoon"})
-    c.post("/api/call/say", json={"text": "Nahi abhi kuch nahi, bye"})
-    seen = c.get("/api/events").json()["events"][-1]["seq"]   # where the page's poll stands after call 1
-
+    c.post("/api/call/say", json={"text": "Abhi time nahi hai"})
+    c.post("/api/call/hangup")
+    last = max(e["seq"] for e in c.get("/api/events").json()["events"])   # what the open page has seen
     c.post("/api/call/start", json={"retailer_id": "R003", "mode": "text"})
-    c.post("/api/call/say", json={"text": "Haan main hi hoon"})
-    new = c.get("/api/events", params={"after": seen}).json()["events"]
+    new = c.get(f"/api/events?after={last}").json()["events"]
     kinds = [e["kind"] for e in new]
-    assert kinds[0] == "call_started" and "agent_transcript" in kinds and "user_transcript" in kinds
+    assert kinds[0] == "call_started" and "agent_transcript" in kinds
+    assert all(e["seq"] > last for e in new)

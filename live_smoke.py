@@ -65,7 +65,7 @@ async def main(rid: str, model: str, turns: list[str] = TURNS) -> None:
         tools=_function_declarations(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
     )
-    client = _client()
+    client = _client(live=True)
     print(f"Connecting to {model} ...")
     try:
         async with client.aio.live.connect(model=model, config=config) as live:

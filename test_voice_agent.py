@@ -62,7 +62,7 @@ def test_text_loop_runs_tools_and_places_order(tmp_path):
 
 def test_model_cannot_skip_readback(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     script = [
         _resp(fc("update_cart", sku_id="P015", qty=2, unit="piece", action="add")),
         _resp(fc("confirm_and_submit_order", retailer_said_yes=True)),   # tries to skip the read-back
@@ -112,7 +112,7 @@ def test_claim_detector_multilingual():
 
 def test_blocked_confirm_says_not_placed(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
     s.note_user_turn("haan")
     r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})   # no read-back yet
@@ -139,7 +139,7 @@ def test_false_confirmation_is_corrected_in_text_mode(tmp_path):
 
 def test_true_confirmation_is_not_flagged(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
     s.call_tool("get_cart_summary")
     s.note_user_turn("haan")
@@ -261,7 +261,7 @@ def test_yes_to_an_unsaved_change_nudges_the_save(tmp_path):
     from voice_agent import confirm_note
     store = DataStore(out_dir=tmp_path)
     s = CallSession(store, "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     sku = s.brief["gated"]["recommendations"][0]["sku_id"]
     s.call_tool("update_cart", {"sku_id": sku, "qty": 1, "action": "add"})
     assert confirm_note(s, "haan theek hai") is None            # not read back yet
@@ -462,6 +462,9 @@ def _replay(monkeypatch, session, script):
         async def send_tool_response(self, **k): pass
         async def receive(self):
             for m in script:
+                if isinstance(m, BaseException):  # the connection drops here
+                    script_done.set()
+                    raise m
                 yield m
                 await asyncio.sleep(0)
             script_done.set()
@@ -471,7 +474,7 @@ def _replay(monkeypatch, session, script):
         async def __aenter__(self): return _Live()
         async def __aexit__(self, *a): return False
 
-    monkeypatch.setattr(voice_agent, "_client", lambda: NS(aio=NS(live=NS(connect=lambda **k: _Connect()))))
+    monkeypatch.setattr(voice_agent, "_client", lambda **kw: NS(aio=NS(live=NS(connect=lambda **k: _Connect()))))
     monkeypatch.setattr(voice_agent, "print", lambda *a, **k: None, raising=False)
 
     async def go():
@@ -530,3 +533,77 @@ def test_voice_replay_retailer_answer_reopens_her_voice(monkeypatch, tmp_path):
     ]
     played, _ = _replay(monkeypatch, s, script)
     assert played == [b"open", b"thanks", b"two-min"]
+
+
+def test_prompt_first_line_is_identity_only_and_replies_are_short(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R011"))
+    assert "first line is ONLY" in p and "no two-minutes question" in p and '"Pesuren"' in p
+    assert "at most TWO short sentences and ONE question" in p and "One product per question" in p
+    assert "never in the opening line" in p and "a big store like yours" in p
+
+
+def test_command_line_entry_points_exist():
+    """run_text was lost in 352610a and `python voice_agent.py --mode text` crashed."""
+    import voice_agent
+    assert callable(voice_agent.run_text) and callable(voice_agent.run_voice) and callable(voice_agent.main)
+
+
+def test_retry_then_success_and_fallback_model():
+    from voice_agent import ModelUnavailable, generate_with_retry
+    import pytest
+
+    class Flaky:
+        def __init__(self, fail_models, fail_times):
+            self.fail_models, self.fail_times, self.calls = fail_models, fail_times, []
+            self.models = self
+        def generate_content(self, model, contents, config):
+            self.calls.append(model)
+            if model in self.fail_models and self.calls.count(model) <= self.fail_times:
+                raise RuntimeError("503 UNAVAILABLE: model is experiencing high demand")
+            return "ok:" + model
+    events = []
+    c = Flaky({"main"}, 2)
+    assert generate_with_retry(c, "main", [], None, fallback="lite", delays=(0.0, 0.0),
+                               on_event=lambda k, d: events.append(d)) == "ok:main"
+    assert c.calls == ["main", "main", "main"] and len(events) == 2
+    c = Flaky({"main"}, 99)
+    assert generate_with_retry(c, "main", [], None, fallback="lite", delays=(0.0,)) == "ok:lite"
+    c = Flaky({"main", "lite"}, 99)
+    with pytest.raises(ModelUnavailable):
+        generate_with_retry(c, "main", [], None, fallback="lite", delays=(0.0,))
+
+
+def test_voice_connection_drop_books_a_callback_and_logs_the_call(monkeypatch, tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    script = [
+        _msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(heard="Avunandi."),
+        ConnectionError("1006 connection closed abnormally"),
+    ]
+    played, rec = _replay(monkeypatch, s, script)
+    assert rec["outcome"] == "TECHNICAL_FAILURE_CALLBACK" and "1006" in rec["technical_failure"]
+    assert "TECHNICAL_FAILURE" in (tmp_path / "callbacks.jsonl").read_text(encoding="utf-8")
+
+
+def test_live_connect_retries_a_busy_server(monkeypatch):
+    import asyncio
+    import voice_agent
+    monkeypatch.setattr(voice_agent, "LIVE_CONNECT_RETRY_S", (0.0, 0.0))
+    attempts = []
+
+    class CM:
+        async def __aenter__(self):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise RuntimeError("503 UNAVAILABLE")
+            return "live"
+        async def __aexit__(self, *a):
+            return False
+
+    from types import SimpleNamespace as NS
+    client = NS(aio=NS(live=NS(connect=lambda **k: CM())))
+
+    async def go():
+        async with voice_agent._live_connect(client, "m", None, lambda *a: None) as live:
+            return live
+    assert asyncio.run(go()) == "live" and len(attempts) == 3
