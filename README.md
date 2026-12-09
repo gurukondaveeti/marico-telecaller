@@ -1,5 +1,16 @@
 # Marico GT telecalling agent
 
+## Quick start
+
+    pip install -r requirements.txt
+    python -m pytest -q                                  # offline tests, no API key needed
+    # set your Gemini key first (PowerShell: $env:GEMINI_API_KEY="..."; bash: export GEMINI_API_KEY=...)
+    python ui.py                                         # demo console: open http://127.0.0.1:8000
+    python voice_agent.py --mode text --retailer R002    # a call in the terminal, typing as the retailer
+
+A real call from the demo console is in `samples/`: the transcript with every tool call, and the OMS order JSON
+it produced.
+
 An AI telecaller ("Priya") that phones General Trade retailers, recommends a replenishment order, offers one
 cross-sell, takes the order in the retailer's language and writes an OMS-ready JSON. The LLM owns the
 conversation; deterministic Python owns every fact (stock at the mapped distributor, billing price, units,
@@ -29,6 +40,7 @@ Models are config: `TEXT_MODEL` / `LIVE_MODEL` in `voice_agent.py`, or `--model`
 | `voice_agent.py` | 2 | System prompt from the brief; Gemini Live voice loop (16 kHz in, 24 kHz out, barge-in, transcripts); text mode with the same tools; language-switch notes; false-claim guard |
 | `ui.py` | 4 | Demo console: call queue, pre-call brief, live transcript, live cart at billing price, every tool call (OK / BLOCKED + reason), outputs, KPIs; text or voice calls |
 | `live_smoke.py` | test | Scripted Live calls (order, cancel, language switch) without a microphone |
+| `samples/` | example | One real console call (`transcript_CALL-0B97A903.json`: verify, recommend, cross-sell refused, read-back, confirm, quantity changed after confirming and re-confirmed, a complaint logged, a switch to Telugu, goodbye) and the order it wrote (`order_ORD-20261209-2A2C6D.json`, revision 2, at billing price). Synthetic retailer data. Recorded before the read-back fix, so the read-back is said twice |
 | `scenario_harness.py` | test | Runs the 19 Call_Scenarios against the agent with a simulated retailer and grades each call on facts; report in `outputs/harness/<run>/report.md` |
 | `test_*.py` | test | Offline tests with a scripted fake model |
 

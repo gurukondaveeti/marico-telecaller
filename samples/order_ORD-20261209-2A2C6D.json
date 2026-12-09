@@ -1,0 +1,40 @@
+{
+  "order_id": "ORD-20261209-2A2C6D",
+  "call_id": "CALL-0B97A903",
+  "retailer_id": "R062",
+  "retailer_name": "Ganesh Provision Store",
+  "distributor_id": "D007",
+  "lines": [
+    {
+      "sku_id": "P018",
+      "product": "Nihar Naturals Coconut Oil 500 ml",
+      "qty": 16,
+      "selling_unit": "piece",
+      "unit_price_inr": 148.0,
+      "line_value_inr": 2368.0
+    }
+  ],
+  "total_value_inr": 2368.0,
+  "price_basis": "Distributor_Billing_Price_INR",
+  "confirmation_status": "CONFIRMED",
+  "language": "Hindi",
+  "timestamp": "2026-12-09T23:35:21",
+  "revision": 2,
+  "amended_at": "2026-12-09T23:35:57",
+  "previous_revisions": [
+    {
+      "revision": 1,
+      "lines": [
+        {
+          "sku_id": "P018",
+          "product": "Nihar Naturals Coconut Oil 500 ml",
+          "qty": 15,
+          "selling_unit": "piece",
+          "unit_price_inr": 148.0,
+          "line_value_inr": 2220.0
+        }
+      ],
+      "total_value_inr": 2220.0
+    }
+  ]
+}
