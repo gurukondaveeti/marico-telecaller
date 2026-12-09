@@ -157,7 +157,7 @@ class Console:
     def queue(self, respect_window: bool) -> list[dict]:
         rows = self.engine.call_queue(respect_window=respect_window)
         keep = ("Retailer_ID", "Retailer_Name", "City", "Retailer_Segment", "Preferred_Language",
-                "Preferred_Calling_Window", "lateness", "urgency", "in_window")
+                "Preferred_Calling_Window", "lateness", "value_weight", "urgency", "in_window")
         return [{k: r.get(k) for k in keep} for r in rows]
 
     def retailer(self, rid: str) -> dict:
@@ -347,7 +347,7 @@ const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&g
 async function api(p,o){const r=await fetch(p,o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.statusText);return j}
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});
 async function loadQueue(){const q=await api("/api/queue?respect_window="+$("win").checked);
- $("queue").innerHTML=q.length?q.map(r=>`<div class="q ${r.Retailer_ID===sel?"sel":""}" data-id="${r.Retailer_ID}"><div class="n">${esc(r.Retailer_Name)} <span class="m">${r.Retailer_ID}</span></div><div class="u" title="urgency = days since last order ÷ purchase frequency × value weight">${r.urgency}</div><div class="m">${esc(r.City)} · ${esc(r.Preferred_Language)} · ${esc(r.Preferred_Calling_Window)}</div><div class="m">${esc(r.Retailer_Segment)}</div></div>`).join(""):'<div class="empty">No retailer is in their calling window right now.</div>';
+ $("queue").innerHTML=q.length?q.map(r=>`<div class="q ${r.Retailer_ID===sel?"sel":""}" data-id="${r.Retailer_ID}"><div class="n">${esc(r.Retailer_Name)} <span class="m">${r.Retailer_ID}</span></div><div class="u" title="urgency = lateness ${r.lateness} (days since last order ÷ purchase frequency) × value weight ${r.value_weight} (average of typical order and monthly sales, each vs the median)">${r.urgency}</div><div class="m">${esc(r.City)} · ${esc(r.Preferred_Language)} · ${esc(r.Preferred_Calling_Window)}</div><div class="m">${esc(r.Retailer_Segment)}</div></div>`).join(""):'<div class="empty">No retailer is in their calling window right now.</div>';
  document.querySelectorAll(".q").forEach(e=>e.onclick=()=>pick(e.dataset.id))}
 async function pick(id){sel=id;loadQueue();const d=await api("/api/retailer/"+id);const p=d.brief.public,g=d.brief.gated;
  const recs=g.recommendations.map(r=>`<tr><td>${esc(r.product)}</td><td class="r">${r.last_qty}</td><td class="r"><b>${r.suggested_qty}</b></td><td class="r">${r.available_stock}</td><td class="r">${inr(r.unit_price_inr)}</td></tr>`).join("");

@@ -283,6 +283,23 @@ def _parse_window(w: str) -> tuple[time, time] | None:
     return time(a, b), time(c, d)
 
 
+def _median(values) -> float:
+    vals = sorted(v for v in values if v)
+    return vals[len(vals) // 2] if vals else 0
+
+
+def value_weight(order_value, order_median, monthly_sales, sales_median) -> float:
+    """How valuable a retailer is, relative to the median retailer (1.0 = median).
+    Blends the typical order (what this call can win) with estimated monthly sales (how big the
+    outlet is). Either figure missing -> the other alone; both missing -> 1.0."""
+    parts = []
+    if order_value and order_median:
+        parts.append(order_value / order_median)
+    if monthly_sales and sales_median:
+        parts.append(monthly_sales / sales_median)
+    return sum(parts) / len(parts) if parts else 1.0
+
+
 class DecisionEngine:
     def __init__(self, store: DataStore):
         self.s = store
@@ -291,17 +308,20 @@ class DecisionEngine:
     def call_queue(self, now: datetime | None = None, respect_window: bool = True) -> list[dict]:
         """Callable retailers, most urgent first.
         urgency = (days since last order of anything / Purchase_Frequency_Days) x value weight,
-        value weight = Typical_Order_Value / median typical order value (so bigger outlets rank higher
-        at equal lateness). DNC retailers are never returned."""
+        value weight = average of (Typical_Order_Value / its median) and (Estimated_Monthly_Sales / its
+        median): the order at stake on this call and the size of the outlet's business, so bigger
+        outlets rank higher at equal lateness. A missing figure falls back to the other one.
+        DNC retailers are never returned."""
         now = now or datetime.now()
         rows = self.s.all("""SELECT r.Retailer_ID, r.Retailer_Name, r.City, r.Retailer_Segment,
-                                    p.Preferred_Calling_Window, p.Preferred_Language, p.Purchase_Frequency_Days,
+                                    r.Estimated_Monthly_Sales_INR, p.Preferred_Calling_Window,
+                                    p.Preferred_Language, p.Purchase_Frequency_Days,
                                     p.Typical_Order_Value_INR, p.Do_Not_Call_Flag,
                                     (SELECT MIN(Days_Since_Last_Order) FROM Purchase_History h
                                      WHERE h.Retailer_ID = r.Retailer_ID) AS days_since_any
                              FROM Retailer_Master r JOIN Retailer_Preferences p USING(Retailer_ID)""")
-        vals = sorted(r["Typical_Order_Value_INR"] or 0 for r in rows)
-        median = vals[len(vals) // 2] or 1
+        order_median = _median(r["Typical_Order_Value_INR"] for r in rows)
+        sales_median = _median(r["Estimated_Monthly_Sales_INR"] for r in rows)
         out = []
         for r in rows:
             if str(r["Do_Not_Call_Flag"]).strip().lower() == "yes":
@@ -312,9 +332,10 @@ class DecisionEngine:
                 continue
             freq = r["Purchase_Frequency_Days"] or 30
             lateness = (r["days_since_any"] or 0) / freq
-            weight = (r["Typical_Order_Value_INR"] or median) / median
+            weight = value_weight(r["Typical_Order_Value_INR"], order_median,
+                                  r["Estimated_Monthly_Sales_INR"], sales_median)
             out.append({**r, "in_window": in_window, "lateness": round(lateness, 2),
-                        "urgency": round(lateness * weight, 3)})
+                        "value_weight": round(weight, 2), "urgency": round(lateness * weight, 3)})
         return sorted(out, key=lambda x: x["urgency"], reverse=True)
 
     # What & how much --------------------------------------------------------

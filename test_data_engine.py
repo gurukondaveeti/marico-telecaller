@@ -6,7 +6,7 @@ from datetime import datetime
 
 import pytest
 
-from data_engine import CallSession, DataStore, DecisionEngine
+from data_engine import CallSession, DataStore, DecisionEngine, value_weight
 
 
 @pytest.fixture
@@ -53,6 +53,28 @@ def test_queue_excludes_dnc_and_respects_window(store):
     assert not ids & {"R001", "R025", "R082"}
     at_6pm = eng.call_queue(now=datetime(2026, 12, 7, 18, 0))
     assert at_6pm and all(r["Preferred_Calling_Window"] == "17:00-19:00" for r in at_6pm)
+
+
+def test_value_weight_blends_order_size_and_monthly_sales():
+    assert value_weight(200, 100, 300, 100) == 2.5       # average of 2.0 and 3.0
+    assert value_weight(100, 100, 100, 100) == 1.0       # the median retailer
+    assert value_weight(None, 100, 300, 100) == 3.0      # missing typical order -> monthly sales alone
+    assert value_weight(200, 100, None, 100) == 2.0      # missing monthly sales -> typical order alone
+    assert value_weight(None, 100, None, 100) == 1.0
+
+
+def test_queue_ranks_by_lateness_times_blended_value(store):
+    q = DecisionEngine(store).call_queue(respect_window=False)
+    assert [r["urgency"] for r in q] == sorted((r["urgency"] for r in q), reverse=True)
+    for r in q:
+        assert r["urgency"] == pytest.approx(r["lateness"] * r["value_weight"], abs=0.02)
+    # monthly sales now moves the order: make the last-ranked late retailer a very big outlet
+    late = [r for r in q if r["lateness"] > 0]
+    rid = late[-1]["Retailer_ID"]
+    store.db.execute("UPDATE Retailer_Master SET Estimated_Monthly_Sales_INR = 50000000 WHERE Retailer_ID = ?", (rid,))
+    q2 = DecisionEngine(store).call_queue(respect_window=False)
+    ids = [r["Retailer_ID"] for r in q2]
+    assert ids.index(rid) < [r["Retailer_ID"] for r in q].index(rid)
 
 
 def test_recommendations_in_stock_and_capped(store):
