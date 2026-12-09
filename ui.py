@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import threading
 import time
@@ -72,6 +73,10 @@ class Console:
         self.text_model, self.live_model = text_model, live_model
         self.lock = threading.Lock()
         self.events: list[dict] = []
+        # Event numbers keep counting across calls. They used to restart at 1 for every call while the open page
+        # kept asking for "events after <last number of the previous call>", so the second call's transcript did
+        # not show until it had more events than the first call (guru, 2026-12-09).
+        self._seq = itertools.count(1)
         self.session: CallSession | None = None
         self.agent: TextAgent | None = None
         self.mode: str | None = None
@@ -80,7 +85,7 @@ class Console:
 
     # ── events ──────────────────────────────────────────────────────────────
     def emit(self, kind: str, data: dict) -> None:
-        ev = {"seq": len(self.events) + 1, "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
+        ev = {"seq": next(self._seq), "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
         if self.session is not None:
             ev["state"] = self.snapshot_state()
         self.events.append(ev)

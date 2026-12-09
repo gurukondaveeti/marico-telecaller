@@ -129,3 +129,21 @@ def test_priya_can_end_a_text_call(tmp_path):
     ev = c.get("/api/events").json()
     assert ev["events"][-1]["kind"] == "call_ended" and not ev["state"]["active"]
     assert c.post("/api/call/say", json={"text": "hello?"}).status_code == 409
+
+
+def test_second_call_transcript_reaches_an_open_page(tmp_path):
+    """guru 2026-12-09: after one call ended and a call to another retailer started, the page showed no transcript
+    (event numbers restarted at 1 while the page asked for events after the first call's last number)."""
+    script = [_resp(types.Part(text="Namaste! Kya Modern Kirana Store se baat ho rahi hai?")),
+              _resp(types.Part(text="Theek hai ji, dhanyavaad.")),
+              _resp(types.Part(text="Namaste! Kya Friends Provisions se baat ho rahi hai?"))]
+    c = _app(tmp_path, script)
+    c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
+    c.post("/api/call/say", json={"text": "Abhi time nahi hai"})
+    c.post("/api/call/hangup")
+    last = max(e["seq"] for e in c.get("/api/events").json()["events"])   # what the open page has seen
+    c.post("/api/call/start", json={"retailer_id": "R003", "mode": "text"})
+    new = c.get(f"/api/events?after={last}").json()["events"]
+    kinds = [e["kind"] for e in new]
+    assert kinds[0] == "call_started" and "agent_transcript" in kinds
+    assert all(e["seq"] > last for e in new)
