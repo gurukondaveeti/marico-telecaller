@@ -733,3 +733,40 @@ def test_cancel_with_no_order_or_cart_records_nothing(tmp_path):
     assert s.call_tool("cancel_order", {"reason_category": "OTHER"})["status"] == "nothing_to_cancel"
     assert s.pending_cancel is None and s.outcome is None
     assert not (tmp_path / "cancellations.jsonl").exists()
+
+
+def test_spoken_readback_with_the_total_counts_no_second_readback(tmp_path):
+    """CALL-77235983: she read the order back from update_cart's reply, the retailer said yes, confirm was refused
+    (readback_required) and she read everything back again. A spoken read-back with the total now counts."""
+    from data_engine import CallSession, DataStore
+    def ready():
+        s = CallSession(DataStore(out_dir=tmp_path), "R002")
+        s.verified = True
+        s.note_user_turn("Set Wet deo 4 piece")
+        assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})["ok"]
+        return s
+    s = ready()
+    s.note_agent_text("Set Wet Deodorant 150 ml, 4 pieces, total 704 rupaye. Confirm kar doon?")
+    s.note_user_turn("Haan, confirm kar do")
+    r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    assert r["ok"] and s.order_id
+    assert "anything else" in r["instruction"] and "No goodbye" in r["instruction"]
+    # no total in what she said -> still needs the read-back
+    s = ready()
+    s.note_agent_text("Noted ji. Aur kuch chahiye?")
+    s.note_user_turn("Haan confirm")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
+    # read back, then the cart changed: the old read-back no longer counts
+    s = ready()
+    s.note_agent_text("4 pieces, total 704 rupaye. Confirm kar doon?")
+    s.note_user_turn("Nahi, 5 kar do")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 5, "unit": "piece", "action": "update"})["ok"]
+    s.note_user_turn("haan")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["error"] == "readback_required"
+    # Indian digit grouping is understood
+    s = ready()
+    s.note_user_turn("10 piece kar do")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 10, "unit": "piece", "action": "update"})["ok"]
+    s.note_agent_text("Set Wet 10 pieces, total 1,760 rupaye. Confirm?")
+    s.note_user_turn("haan ji")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]

@@ -427,6 +427,7 @@ class CallSession:
     verified: bool | None = None
     cart: dict[str, int] = field(default_factory=dict)
     cart_version: int = 0
+    cart_changed_at: int = 0  # len(agent_texts) at the latest cart change: a spoken read-back must come after it
     summary_version: int = -1
     unclear_count: int = 0
     cross_sell_offered: bool = False
@@ -721,6 +722,7 @@ class CallSession:
             if sku_id in self.cart:
                 del self.cart[sku_id]
                 self.cart_version += 1
+                self.cart_changed_at = len(self.agent_texts)
                 self._mark_amending()
             return {"ok": True, "cart": self._cart_lines(), **self._amend_note()}
         if action not in {"add", "update"}:
@@ -779,6 +781,7 @@ class CallSession:
         self.cart[sku_id] = n
         self.unclear_qty_streak = 0
         self.cart_version += 1
+        self.cart_changed_at = len(self.agent_texts)
         self._mark_amending()
         res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines(), **self._amend_note()}
         # Cross-sell is revealed only once the core order has started, and only once.
@@ -816,6 +819,18 @@ class CallSession:
                                "say yes, call confirm_and_submit_order: only that saves the change. Never say the "
                                "order is updated before it returns ok. Until then the original order stands."}
 
+    def _spoken_readback_turn(self) -> int | None:
+        """Turn of Priya's latest line, spoken after the latest cart change, that says the cart total and asks
+        (a question). None if she has not read the current cart back aloud."""
+        total = self._cart_lines()["total_value_inr"]
+        if not self.cart or total <= 0:
+            return None
+        for turn, text in reversed(self.agent_texts[self.cart_changed_at:]):
+            said = {float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", text)} | spoken_numbers(text)
+            if round(total, 2) in {round(v, 2) for v in said} and "?" in text:
+                return turn
+        return None
+
     def awaiting_confirmation(self) -> bool:
         """The latest cart (new order or a change to a placed one) has been read back and only needs a yes."""
         return bool(self.cart) and self.summary_version == self.cart_version and (self.amending or not self.order_id)
@@ -849,6 +864,11 @@ class CallSession:
             return {"ok": False, "error": "empty_cart",
                     "message": "Nothing to confirm." + (" If they want nothing at all, that is cancel_order."
                                                         if self.order_id else "")}
+        if self.summary_version != self.cart_version and (turn := self._spoken_readback_turn()) is not None:
+            # Seen live (CALL-77235983): she read the order back from update_cart's reply, the retailer said yes,
+            # confirm was refused, she called get_cart_summary and read the whole order back a second time. A
+            # read-back she actually spoke after the latest change, with the cart total in it, counts.
+            self.summary_version, self.readback_turn = self.cart_version, turn
         if self.summary_version != self.cart_version:
             return {"ok": False, "error": "readback_required",
                     "message": "The cart changed after the last read-back (or was never read back). Call "
@@ -894,7 +914,9 @@ class CallSession:
         self.placed_order = order
         self.outcome = "ORDER_PLACED"  # call stays open: the retailer can still cancel before hanging up
         return {"ok": True, "order_id": self.order_id, "total_value_inr": c["total_value_inr"],
-                "file": str(path), "instruction": "Thank the retailer and close."}
+                "file": str(path), "instruction": "Say in one short line that the order is placed, then ask if they "
+                                                  "need anything else. No goodbye yet: end_call only after they "
+                                                  "answer."}
 
     def _save_amendment(self) -> dict:
         """Re-confirmation of a changed placed order: same order_id, stock moved by the difference only."""
@@ -1052,11 +1074,13 @@ class CallSession:
             self.amending = False
             self.cart.clear()
             self.cart_version += 1
+            self.cart_changed_at = len(self.agent_texts)
         elif self.cart:
             rec.update({"stage": "BEFORE_CONFIRMATION", "value_lost_inr": self._cart_lines()["total_value_inr"],
                         "lines": [{"sku_id": s, "qty": q} for s, q in self.cart.items()]})
             self.cart.clear()
             self.cart_version += 1
+            self.cart_changed_at = len(self.agent_texts)
             self.outcome = "CANCELLED_BEFORE_CONFIRM"
         else:
             rec["stage"] = "NO_ORDER_IN_CALL"
