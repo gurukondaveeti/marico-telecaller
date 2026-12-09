@@ -537,3 +537,9 @@ def test_prompt_first_line_is_identity_only_and_replies_are_short(tmp_path):
     assert "first line is ONLY" in p and "no two-minutes question" in p and '"Pesuren"' in p
     assert "at most TWO short sentences and ONE question" in p and "One product per question" in p
     assert "never in the opening line" in p and "a big store like yours" in p
+
+
+def test_command_line_entry_points_exist():
+    """run_text was lost in 352610a and `python voice_agent.py --mode text` crashed."""
+    import voice_agent
+    assert callable(voice_agent.run_text) and callable(voice_agent.run_voice) and callable(voice_agent.main)

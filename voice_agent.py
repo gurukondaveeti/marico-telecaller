@@ -680,6 +680,33 @@ class TextAgent:
         return reply
 
 
+def run_text(rid: str, model: str) -> None:
+    store = DataStore()
+    session = CallSession(store, rid)
+    print(f"── Text call to {rid} {session.brief['public']['retailer_name']} "
+          f"({session.brief['public']['language']}) via {model}. Type /quit to hang up.\n")
+    agent = TextAgent(session, model=model, on_event=console_events)
+    try:
+        agent.opening()
+        while not session.ended:
+            try:
+                line = input("Retailer: ").strip()
+            except (EOFError, KeyboardInterrupt):
+                break
+            if not line:
+                continue
+            if line in {"/quit", "/hangup"}:
+                break
+            agent.respond(line)
+            if session.outcome and not session.ended:
+                print("    (call outcome so far: " + session.outcome + ". Keep talking, or /quit to hang up.)")
+    finally:  # the call is always logged, even on Ctrl+C or an API error
+        print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Voice mode (Gemini Live)
+# ─────────────────────────────────────────────────────────────────────────────
 async def run_voice(rid: str, model: str, on_event: EventFn = console_events, session: CallSession | None = None,
                     stop: asyncio.Event | None = None) -> dict:
     """Voice call over Gemini Live. on_event receives transcript / tool / guard events (console or the demo UI);
