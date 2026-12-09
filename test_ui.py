@@ -129,3 +129,26 @@ def test_priya_can_end_a_text_call(tmp_path):
     ev = c.get("/api/events").json()
     assert ev["events"][-1]["kind"] == "call_ended" and not ev["state"]["active"]
     assert c.post("/api/call/say", json={"text": "hello?"}).status_code == 409
+
+
+def test_second_call_transcript_reaches_the_page(tmp_path):
+    """Bug seen 2026-12-09: after one call ended and a call to another retailer started, the page showed no
+    transcript. Each call restarted seq at 1 while the page kept asking for events after the old call's last seq."""
+    script = [
+        _resp(types.Part(text="Namaste! Main Marico se Priya bol rahi hoon. Kya Modern Kirana Store se baat ho rahi hai?")),
+        _resp(fc("verify_retailer_identity", is_verified=True)),
+        _resp(types.Part(text="Dhanyavaad ji. Do minute hai?")),
+        _resp(fc("end_call", reason="retailer is busy and said bye")),
+        _resp(types.Part(text="Theek hai ji, namaste!")),
+    ]
+    c = _app(tmp_path, script)
+    c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
+    c.post("/api/call/say", json={"text": "Haan main hi hoon"})
+    c.post("/api/call/say", json={"text": "Nahi abhi kuch nahi, bye"})
+    seen = c.get("/api/events").json()["events"][-1]["seq"]   # where the page's poll stands after call 1
+
+    c.post("/api/call/start", json={"retailer_id": "R003", "mode": "text"})
+    c.post("/api/call/say", json={"text": "Haan main hi hoon"})
+    new = c.get("/api/events", params={"after": seen}).json()["events"]
+    kinds = [e["kind"] for e in new]
+    assert kinds[0] == "call_started" and "agent_transcript" in kinds and "user_transcript" in kinds

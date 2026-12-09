@@ -72,6 +72,7 @@ class Console:
         self.text_model, self.live_model = text_model, live_model
         self.lock = threading.Lock()
         self.events: list[dict] = []
+        self.seq = 0  # never reset: the page asks for events after the last seq it saw, across calls
         self.session: CallSession | None = None
         self.agent: TextAgent | None = None
         self.mode: str | None = None
@@ -80,7 +81,8 @@ class Console:
 
     # ── events ──────────────────────────────────────────────────────────────
     def emit(self, kind: str, data: dict) -> None:
-        ev = {"seq": len(self.events) + 1, "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
+        self.seq += 1
+        ev = {"seq": self.seq, "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
         if self.session is not None:
             ev["state"] = self.snapshot_state()
         self.events.append(ev)
