@@ -62,7 +62,7 @@ def test_text_loop_runs_tools_and_places_order(tmp_path):
 
 def test_model_cannot_skip_readback(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     script = [
         _resp(fc("update_cart", sku_id="P015", qty=2, unit="piece", action="add")),
         _resp(fc("confirm_and_submit_order", retailer_said_yes=True)),   # tries to skip the read-back
@@ -112,7 +112,7 @@ def test_claim_detector_multilingual():
 
 def test_blocked_confirm_says_not_placed(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
     s.note_user_turn("haan")
     r = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})   # no read-back yet
@@ -139,7 +139,7 @@ def test_false_confirmation_is_corrected_in_text_mode(tmp_path):
 
 def test_true_confirmation_is_not_flagged(tmp_path):
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
     s.call_tool("get_cart_summary")
     s.note_user_turn("haan")
@@ -261,7 +261,7 @@ def test_yes_to_an_unsaved_change_nudges_the_save(tmp_path):
     from voice_agent import confirm_note
     store = DataStore(out_dir=tmp_path)
     s = CallSession(store, "R002")
-    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.verified = True  # identity gate is tested in test_identity_*
     sku = s.brief["gated"]["recommendations"][0]["sku_id"]
     s.call_tool("update_cart", {"sku_id": sku, "qty": 1, "action": "add"})
     assert confirm_note(s, "haan theek hai") is None            # not read back yet
@@ -530,3 +530,10 @@ def test_voice_replay_retailer_answer_reopens_her_voice(monkeypatch, tmp_path):
     ]
     played, _ = _replay(monkeypatch, s, script)
     assert played == [b"open", b"thanks", b"two-min"]
+
+
+def test_prompt_first_line_is_identity_only_and_replies_are_short(tmp_path):
+    p = build_system_prompt(CallSession(DataStore(out_dir=tmp_path), "R011"))
+    assert "first line is ONLY" in p and "no two-minutes question" in p and '"Pesuren"' in p
+    assert "at most TWO short sentences and ONE question" in p and "One product per question" in p
+    assert "never in the opening line" in p and "a big store like yours" in p

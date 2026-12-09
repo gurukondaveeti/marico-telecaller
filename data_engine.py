@@ -586,8 +586,32 @@ class CallSession:
         return out
 
     # ── Tool 1 ──────────────────────────────────────────────────────────────
+    def identity_confirmed(self) -> bool:
+        """The retailer's own words say yes / it's me / the shop name. Seen live (CALL-7D3C044D): 'Pesuren' ('I'll
+        talk') was taken as identity confirmation; 'Hello?', 'ji' or 'okay' are not confirmation either."""
+        words = " ".join(t for _, t in self.user_texts if t.strip()).lower()
+        if not words:
+            return False
+        toks = set(_qty_tokens(words))
+        if toks & _ID_YES:
+            return True
+        if toks & _NO:  # "owner nahi hai", "illa": no yes, so the shop name or "owner" alone does not count
+            return False
+        if any(p in words for p in _ID_PHRASES):
+            return True
+        name = self.brief["public"]["retailer_name"].lower()
+        own = {w for w in _qty_tokens(name) if len(w) >= 3 and w not in _GENERIC_SHOP_WORDS}
+        return bool(own & toks)
+
     def verify_retailer_identity(self, is_verified: bool) -> dict:
-        """CS15 privacy gate."""
+        """CS15 privacy gate. A 'yes' only counts when the retailer's own words confirm it (identity_confirmed)."""
+        if is_verified and not self.identity_confirmed():
+            shop = self.brief["public"]["retailer_name"]
+            return {"ok": False, "error": "identity_not_confirmed",
+                    "retailer_said": self._retailer_words_since(0)[:200],
+                    "message": f"The person has not confirmed this is {shop}. Ask only that, naturally, in their "
+                               f"language (meaning: 'Is this {shop}?'), then stop and wait for a yes or the shop "
+                               "name. Do not mention orders, products or the two minutes yet."}
         if not is_verified:
             self.verified = False
             self._finish("WRONG_PERSON")
@@ -953,6 +977,13 @@ class CallSession:
         so an order the retailer asked to cancel never silently goes to the distributor."""
         if (e := self._need_verified()):
             return e
+        if not self.order_id and not self.cart and not self.pending_cancel:
+            # Seen live (CALL-DCCF8D4E): "stop it" was taken as a cancel with no order in the call, and Priya then
+            # said "the order is cancelled". Nothing exists to cancel, so nothing is recorded.
+            return {"ok": True, "status": "nothing_to_cancel", "order_status": self._order_status(),
+                    "instruction": "There is no order or cart in this call, so nothing was cancelled: never say "
+                                   "anything was cancelled. Ask briefly what they mean: end the call, or a problem "
+                                   "with an earlier order (then log COMPLAINT)."}
         if retailer_changed_mind:
             if not self.pending_cancel:
                 return {"ok": True, "status": "nothing_pending", "order_status": self._order_status()}
@@ -1037,7 +1068,7 @@ class CallSession:
                                      "if they want a different order instead, take it fresh and confirm it as usual.",
                "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
                "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
-                                   "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
+                                   "complaint (log COMPLAINT) and say it is noted for the team to check."}[rec["stage"]]
         if improvement.strip() or auto:
             instr = ("Now confirm in one line that it is cancelled and thank them for the feedback. If they want a "
                      "different order instead, take it now. If you promise a callback, call schedule_callback. Never "
@@ -1287,6 +1318,18 @@ _YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sa
         "beku", "kodi", "kalisi", "haaki", "ಬೇಕು", "ಕೊಡಿ", "ಕಳಿಸಿ"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই",
        "vaddu", "vaddandi", "ledu", "kavaledu", "venda", "vendam", "beda", "వద్దండి", "కావాలేదు", "வேண்டாம்"}
+
+
+# Identity answers (verify_retailer_identity). Stricter than _YES: "ji", "ok", "theek", "sare" or "kavali" alone do
+# not confirm WHO is speaking.
+_ID_YES = {"haan", "han", "haa", "ha", "hanji", "haanji", "yes", "yeah", "yep", "yup", "bilkul", "avunu", "avunandi",
+           "avnu", "aama", "aamam", "aam", "houdu", "hoy", "hoi", "हाँ", "हां", "होय", "అవును",
+           "అవునండి", "ಹೌದು", "ஆமா", "ஆமாம்", "ஆம்", "হ্যাঁ", "হয়", "হয়", "હા", "ହଁ", "അതെ", "ശരിയാണ്"}
+_ID_PHRASES = ("main hi", "main hoon", "mai hi", "owner", "malik", "maalik", "मालिक", "मैं ही", "nene",
+               "naan thaan", "naane", "naanu", "yajamani", "నేనే", "ఓనర్", "நான் தான்", "ನಾನೇ", "this is the shop")
+_GENERIC_SHOP_WORDS = {"store", "stores", "shop", "traders", "trader", "general", "kirana", "provisions", "provision",
+                       "mart", "supermarket", "super", "market", "enterprises", "agencies", "and", "the", "sons",
+                       "brothers", "bros", "retail", "centre", "center", "emporium", "bhandar", "dukaan", "new"}
 
 
 def _qty_tokens(text: str) -> list[str]:

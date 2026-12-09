@@ -16,8 +16,8 @@ def store(tmp_path):
 
 def session(store, rid="R002", verify=True):
     s = CallSession(store, rid)
-    if verify:
-        s.call_tool("verify_retailer_identity", {"is_verified": True})
+    if verify:  # the identity gate itself is tested in test_identity_*; these tests drive tools directly
+        s.verified = True
     return s
 
 
@@ -696,3 +696,40 @@ def test_complaint_is_for_a_person_to_verify_with_the_retailers_words(tmp_path):
     assert "call back" in r["instruction"] and "Do NOT promise" in r["instruction"]
     assert not (tmp_path / "callbacks.jsonl").exists()                # no callback is booked for a complaint
     assert "16 vachayi" in (tmp_path / "escalations.jsonl").read_text(encoding="utf-8")
+
+
+def test_identity_needs_the_retailers_own_yes_or_shop_name(tmp_path):
+    """CALL-7D3C044D: 'Pesuren' ('I'll talk') was taken as 'yes, this is Ganesh Traders'."""
+    from data_engine import CallSession, DataStore
+    store = DataStore(out_dir=tmp_path)
+    def answer(*said):
+        s = CallSession(store, "R011")
+        for t in said:
+            s.note_user_turn(t)
+        return s, s.call_tool("verify_retailer_identity", {"is_verified": True})
+    for said in [(), ("Hello?",), ("Pesuren",), ("ji",), ("okay, boliye",), ("Kaun bol rahe ho?",),
+                 ("Who is speaking?",), ("Owner nahi hai abhi",)]:
+        s, r = answer(*said)
+        assert r["ok"] is False and r["error"] == "identity_not_confirmed" and s.verified is not True, said
+        assert "recommendations" not in r                                   # no history leaks
+    for said in [("Haan ji, main hi hoon",), ("Avunandi",), ("అవునండి",), ("Yes, Ganesh Traders",),
+                 ("Ganesh here",), ("Pesuren", "aama")]:
+        s, r = answer(*said)
+        assert r["ok"] and s.verified is True, said
+    s, r = answer("Nahi, galat number")
+    r = s.call_tool("verify_retailer_identity", {"is_verified": False})   # a denial needs no proof
+    assert r["ok"] and r["verified"] is False
+
+
+def test_cancel_with_no_order_or_cart_records_nothing(tmp_path):
+    """CALL-DCCF8D4E: 'daanni aapu' (stop it) became a recorded cancellation with no order in the call."""
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R033")
+    s.verified = True
+    s.note_user_turn("daanni aapu")
+    r = s.call_tool("cancel_order", {})
+    assert r["ok"] and r["status"] == "nothing_to_cancel" and "never say" in r["instruction"]
+    s.note_user_turn("aapu")
+    assert s.call_tool("cancel_order", {"reason_category": "OTHER"})["status"] == "nothing_to_cancel"
+    assert s.pending_cancel is None and s.outcome is None
+    assert not (tmp_path / "cancellations.jsonl").exists()
