@@ -315,12 +315,97 @@ def test_silence_after_the_order_waits_for_the_retailer(tmp_path):
     assert hangup_delay(s, "Selavu andi, manchi roju!") == HANGUP_AFTER_S
 
 
-def test_one_reply_holds_back_everything_after_a_question():
-    from voice_agent import one_reply
-    heard, held = one_reply(["Sare andi, chustunnanu.", "Enni packets kavali?", "Enni packets kavali andi?",
-                             "Yes andi, confirm cheyavachu."])
-    assert heard == "Sare andi, chustunnanu. Enni packets kavali?" and len(held) == 2
-    assert one_reply(["Noted.", "Anything else?"]) == ("Noted. Anything else?", [])
+def test_summary_reply_keeps_only_the_reply_after_the_last_tool_result():
+    from voice_agent import summary_reply
+    steps = [("Sare andi, add chestunnanu.", True), ("", True), ("Parachute 10 pieces, total 1,760. Confirm cheyamantara?", False)]
+    reply, dropped, idx = summary_reply(steps)
+    assert reply.startswith("Parachute 10") and dropped == ["Sare andi, add chestunnanu."] and idx == [0]
+    assert summary_reply([("Namaste ji. Kya yeh Modern Kirana hai?", False)]) == ("Namaste ji. Kya yeh Modern Kirana hai?", [], [])
+    # nothing said after the tool result: the last thing she said with a tool call is used, not silence
+    assert summary_reply([("Dhanyavaad ji, namaste!", True), ("", False)]) == ("Dhanyavaad ji, namaste!", [], [])
+
+
+def test_text_mode_one_summary_reply_and_history_matches_what_was_heard(tmp_path):
+    """CALL-D83C1688 in text mode: 'confirmed, thanks, bye' said together with the confirm call, then the reply
+    after the result. The retailer gets one reply, and the dropped words are removed from the model's history."""
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    script = [
+        _resp(types.Part(text="Namaste ji, kya yeh Modern Kirana Store hai?")),
+        _resp(types.Part(text="Dhanyavaad ji, do minute hai?"), fc("verify_retailer_identity", is_verified=True)),
+        _resp(types.Part(text="Dhanyavaad ji. Do minute baat kar sakte hain?")),
+    ]
+    events = []
+    a = TextAgent(s, client=FakeClient(script), model="fake", on_event=lambda k, d: events.append((k, d)))
+    a.opening()
+    assert a.respond("Haan ji, main hi hoon") == "Dhanyavaad ji. Do minute baat kar sakte hain?"
+    assert s.held_back[-1]["text"] == "Dhanyavaad ji, do minute hai?" and s.held_back[-1]["why"] == "spoken_with_tool_call"
+    model_texts = [p.text for c in a.history if c.role == "model" for p in (c.parts or []) if p.text]
+    assert "Dhanyavaad ji, do minute hai?" not in model_texts
+    assert any(p.function_call for c in a.history for p in (c.parts or []))  # the tool call itself is kept
+
+
+def test_reply_gate_drops_speech_before_a_tool_call_and_bounds_the_delay():
+    from voice_agent import ReplyGate
+    clock = [0.0]
+    g = ReplyGate(2.0, lambda: clock[0])
+    assert g.add_audio(b"a1") == [] and g.add_text("Order confirm ayindi.") is None
+    assert g.tool_call() == ("", "Order confirm ayindi.")       # dropped, kept as fallback
+    assert g.add_text(" Dhanyavadalu.") == " Dhanyavadalu."     # late transcript of the dropped speech
+    assert g.fallback[1] == "Order confirm ayindi. Dhanyavadalu."
+    assert g.add_audio(b"s1") == []                             # the summary reply: held until complete
+    assert g.fallback is None                                   # she spoke again, the fallback is not needed
+    assert g.finish() == ([b"s1"], "")
+    # a long reply with no tool call starts playing after hold_s and then streams
+    assert g.add_audio(b"l1") == []
+    clock[0] = 2.5
+    assert g.add_audio(b"l2") == [b"l1", b"l2"] and g.add_audio(b"l3") == [b"l3"]
+    assert g.tool_call() == ("", "")                            # already heard: nothing to drop
+    # dropped speech and then silence: played after SUMMARY_FALLBACK_S
+    g.add_audio(b"bye"); g.add_text("Selavu andi!")
+    g.tool_call()
+    assert g.due_fallback() is None
+    clock[0] = 10.0
+    assert g.due_fallback() == ([b"bye"], "Selavu andi!")
+
+
+def _placed_ready_r002(tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.note_user_turn("Haan ji, main hi hoon")
+    s.call_tool("verify_retailer_identity", {"is_verified": True})
+    s.note_user_turn("Set Wet deo 4 piece")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})["ok"]
+    s.call_tool("get_cart_summary", {})
+    return s
+
+
+def test_voice_replay_of_call_d83c1688_says_confirmed_once(monkeypatch, tmp_path):
+    """Live CALL-D83C1688: 'confirmed, thanks, bye' spoken with confirm + end_call, end_call refused, then
+    'confirmed... anything else?'. Now only the reply after the tool results is played."""
+    s = _placed_ready_r002(tmp_path)
+    script = [
+        _msg(heard="Sare, confirm cheyandi."),
+        _msg(said="Mee order confirm ayindi. Dhanyavadalu, selavu.", audio=b"early"),
+        _msg(tool=("confirm_and_submit_order", {"retailer_said_yes": True})),
+        _msg(tool=("end_call", {"reason": "done"})),
+        _msg(said="Mee order confirm ayindi andi. Inkemaina kavala?", audio=b"summary"), _msg(done=True),
+    ]
+    played, rec = _replay(monkeypatch, s, script)
+    assert played == [b"summary"]
+    assert s.order_id and s.outcome == "ORDER_PLACED"
+    assert s.held_back[0]["why"] == "spoken_with_tool_call" and s.held_back[0]["text"].startswith("Mee order confirm ayindi.")
+    assert [t for n, t in s.agent_texts] == ["Mee order confirm ayindi andi. Inkemaina kavala?"]
+
+
+def test_voice_replay_dropped_reply_is_played_if_nothing_follows(monkeypatch, tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    script = [
+        _msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(heard="Avunandi."),
+        _msg(said="Dhanyavadalu andi. Rendu nimishalu unda?", audio=b"early"),
+        _msg(tool=("verify_retailer_identity", {"is_verified": True})), _msg(done=True),
+    ]
+    played, _ = _replay(monkeypatch, s, script)
+    assert played == [b"open", b"early"]                          # never dead air
 
 
 def test_prompt_says_she_speaks_only_as_priya(tmp_path):

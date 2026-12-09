@@ -152,6 +152,10 @@ HARD RULES
 - Speak in short, natural phone sentences (1-2 at a time). One question at a time. Be respectful in their language.
 - You are a woman: always use feminine verb forms in Hindi/Hinglish ("main kar rahi hoon", "check kar leti hoon",
   "bol rahi hoon"), never "raha/leta", and the feminine/first-person forms of whatever language you are speaking.
+- TOOLS FIRST, THEN ONE REPLY. When you need a tool, call it straight away without saying anything first (no
+  "let me check", no guessing the result). The retailer hears only what you say after the LAST tool result of your
+  turn, so that one reply must carry everything: what happened (from the results) and your next question. Never
+  repeat in it something you already told them earlier in the call.
 - Never say you have added, changed or confirmed something until the tool has returned ok. Call the tool first,
   then speak about the result. If the tool blocked it, explain that instead. A tool result with "NOT_DONE" means
   it did NOT happen: never say the order is confirmed, placed or cancelled unless that exact tool returned ok.
@@ -444,15 +448,103 @@ def hangup_delay(session: CallSession, said: str) -> float | None:
     return HANGUP_AFTER_S
 
 
-def one_reply(parts: list[str]) -> tuple[str, list[str]]:
-    """ONE reply per retailer utterance. Every tool result makes the model speak again, so after one sentence from
-    the retailer Priya used to talk two or three times in a row, repeating her question and once even saying the
-    retailer's 'yes' herself (CALL-1C55F6B1, CALL-45C9AAB8). Once she has asked a question, the rest is held back
-    until the retailer answers. Returns (what the retailer hears, what was held back)."""
-    heard, held = [], []
-    for p in parts:
-        (held if heard and ends_with_question(heard[-1]) else heard).append(p)
-    return " ".join(heard).strip(), held
+# ── One summary reply after tool calls ────────────────────────────────────────
+# Why Priya repeated herself: in Gemini Live every tool result starts a NEW spoken reply. The model usually speaks
+# while it calls a tool ("order confirmed, thank you" + confirm_and_submit_order), then speaks AGAIN when the result
+# comes back, and the tool's reply often asks for the same thing ("read back every line", "say goodbye"). So one
+# retailer sentence plus three tool calls became up to four replies (CALL-1C55F6B1 turn 5, CALL-D83C1688 turn 5,
+# CALL-77235983 turn 6). Fix: whatever she says in the same breath as a tool call is held back; the retailer hears
+# only the reply made after the last tool result, which has every result in hand and so sums them up once.
+SUMMARY_HOLD_S = float(os.environ.get("PRIYA_SUMMARY_HOLD_S", "2.0"))   # longest wait before her audio must start
+SUMMARY_FALLBACK_S = float(os.environ.get("PRIYA_SUMMARY_FALLBACK_S", "5.0"))  # silence after a dropped reply
+NOT_HEARD_NOTE = ("Nothing you said before this result was played to the retailer. Your next reply is the only "
+                  "thing they hear: give the outcome and your next question in one short reply.")
+
+
+class ReplyGate:
+    """Voice mode. Holds each stretch of Priya's audio (a "segment") until we know whether a tool call follows it.
+    - tool call before the segment finished: the segment is dropped (kept only as a fallback);
+    - turn_complete: the segment is released to the speaker;
+    - the segment ran longer than hold_s with no tool call: it is released and streamed (bounds the delay).
+    If a dropped segment is followed by silence (the model says nothing after the tool result), the dropped audio
+    is played after all, so the retailer is never left with dead air."""
+
+    def __init__(self, hold_s: float, now: Callable[[], float]):
+        self.hold_s, self.now = hold_s, now
+        self.audio: list[bytes] = []
+        self.text: list[str] = []
+        self.started: float | None = None
+        self.streaming = False
+        self.fallback: tuple[list[bytes], str] | None = None
+        self.dropped_at: float | None = None
+        self.late_text = False  # transcript of dropped speech can arrive after the tool call
+
+    def _clear(self) -> None:
+        self.audio, self.text, self.started, self.streaming = [], [], None, False
+
+    def add_audio(self, data: bytes) -> list[bytes]:
+        """Returns the chunks to play now."""
+        self.late_text = False
+        self.fallback, self.dropped_at = None, None  # she is speaking again: the dropped reply is not needed
+        if self.streaming:
+            return [data]
+        if self.started is None:
+            self.started = self.now()
+        self.audio.append(data)
+        if self.now() - self.started >= self.hold_s:
+            self.streaming = True
+            out, self.audio = self.audio, []
+            return out
+        return []
+
+    def add_text(self, text: str) -> str | None:
+        """Adds transcript. Returns the text instead if it belongs to speech that was already dropped."""
+        if self.late_text:
+            if self.fallback:
+                self.fallback = (self.fallback[0], self.fallback[1] + text)
+            return text
+        self.text.append(text)
+        return None
+
+    def tool_call(self) -> tuple[str, str]:
+        """A tool call arrived. Returns (heard_text, dropped_text) for the segment so far."""
+        text = "".join(self.text)
+        if self.streaming or not (self.audio or text.strip()):
+            self._clear()
+            return text, ""
+        self.fallback, self.dropped_at = (self.audio, text), self.now()
+        self._clear()
+        self.late_text = True
+        return "", text
+
+    def finish(self) -> tuple[list[bytes], str]:
+        """turn_complete: returns (chunks to play, text heard)."""
+        out, text = self.audio, "".join(self.text)
+        self._clear()
+        return out, text
+
+    def due_fallback(self) -> tuple[list[bytes], str] | None:
+        """The dropped reply, if nothing has been said for SUMMARY_FALLBACK_S since it was dropped."""
+        if self.fallback and self.dropped_at is not None and self.now() - self.dropped_at >= SUMMARY_FALLBACK_S:
+            fb, self.fallback, self.dropped_at, self.late_text = self.fallback, None, None, False
+            return fb
+        return None
+
+    def interrupt(self) -> None:
+        self._clear()
+        self.fallback, self.dropped_at, self.late_text = None, None, False
+
+
+def summary_reply(steps: list[tuple[str, bool]]) -> tuple[str, list[str], list[int]]:
+    """Text mode, same rule as ReplyGate. steps = (text, had_tool_call) per model step of one turn. Text spoken
+    together with a tool call is dropped; the reply is the text of the step after the last tool result. If that
+    step said nothing, the last dropped text is used. Returns (reply, dropped texts, indexes of dropped steps)."""
+    final = [i for i, (t, calls) in enumerate(steps) if t and not calls]
+    dropped = [i for i, (t, calls) in enumerate(steps) if t and calls]
+    if not final and dropped:
+        final, dropped = [dropped[-1]], dropped[:-1]
+    reply = " ".join(steps[i][0] for i in final).strip()
+    return reply, [steps[i][0] for i in dropped], dropped
 
 
 def should_arm_hangup(session: CallSession, said: str) -> bool:
@@ -529,10 +621,12 @@ class TextAgent:
         return reply
 
     def _run(self, model_text: str) -> str:
-        """One model turn: send model_text, execute tool calls until the model speaks. Returns the speech."""
+        """One model turn: send model_text, execute tool calls until the model speaks. Returns the speech: one
+        summary reply made after the last tool result (see summary_reply)."""
         t = self.types
         self.history.append(t.Content(role="user", parts=[t.Part(text=model_text)]))
-        spoken: list[str] = []
+        steps: list[tuple[str, bool]] = []
+        step_index: list[int] = []  # history index of each step's model content
         for _ in range(MAX_TOOL_STEPS):
             resp = self.client.models.generate_content(model=self.model, contents=self.history, config=self.config)
             cand = resp.candidates[0] if resp.candidates else None
@@ -540,8 +634,8 @@ class TextAgent:
             self.history.append(content)
             calls = [p.function_call for p in (content.parts or []) if p.function_call]
             text = "".join(p.text for p in (content.parts or []) if p.text and not getattr(p, "thought", False))
-            if text.strip():
-                spoken.append(text.strip())
+            steps.append((text.strip(), bool(calls)))
+            step_index.append(len(self.history) - 1)
             if not calls:
                 break
             parts = []
@@ -551,40 +645,18 @@ class TextAgent:
                 self.on_event("tool", {"name": fc.name, "args": args, "result": result})
                 parts.append(t.Part.from_function_response(name=fc.name, response=result))
             self.history.append(t.Content(role="user", parts=parts))
-        reply, held = one_reply(spoken)
-        if held:
-            self.session.held_back.append({"turn": self.session.user_turns, "text": " ".join(held)})
-            self.on_event("held_back", {"text": " ".join(held)})
+        reply, dropped, dropped_steps = summary_reply(steps)
+        for i in dropped_steps:  # the retailer never heard it, so the model must not think she said it
+            c = self.history[step_index[i]]
+            self.history[step_index[i]] = t.Content(role=c.role, parts=[
+                p for p in (c.parts or []) if not p.text or getattr(p, "thought", False) or p.function_call])
+        if dropped:
+            self.session.held_back.append({"turn": self.session.user_turns, "text": " ".join(dropped),
+                                           "why": "spoken_with_tool_call"})
+            self.on_event("held_back", {"text": " ".join(dropped)})
         return reply
 
 
-def run_text(rid: str, model: str) -> None:
-    store = DataStore()
-    session = CallSession(store, rid)
-    print(f"── Text call to {rid} {session.brief['public']['retailer_name']} "
-          f"({session.brief['public']['language']}) via {model}. Type /quit to hang up.\n")
-    agent = TextAgent(session, model=model, on_event=console_events)
-    try:
-        agent.opening()
-        while not session.ended:
-            try:
-                line = input("Retailer: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                break
-            if not line:
-                continue
-            if line in {"/quit", "/hangup"}:
-                break
-            agent.respond(line)
-            if session.outcome and not session.ended:
-                print("    (call outcome so far: " + session.outcome + ". Keep talking, or /quit to hang up.)")
-    finally:  # the call is always logged, even on Ctrl+C or an API error
-        print("\n── Call log:", json.dumps(session.close(), ensure_ascii=False))
-
-
-# ─────────────────────────────────────────────────────────────────────────────
-# Voice mode (Gemini Live)
-# ─────────────────────────────────────────────────────────────────────────────
 async def run_voice(rid: str, model: str, on_event: EventFn = console_events, session: CallSession | None = None,
                     stop: asyncio.Event | None = None) -> dict:
     """Voice call over Gemini Live. on_event receives transcript / tool / guard events (console or the demo UI);
@@ -608,6 +680,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
     done = asyncio.Event()
     hangup_at: list = [None]  # auto hang-up a few seconds after the closing line, unless the retailer speaks
     last_voice: list = [0.0]   # last time the mic heard speech-level sound (transcripts can lag by seconds)
+    gates: list[ReplyGate] = []  # the receive loop's gate, shared with the watchdog
+    dropped_rec: list[dict] = []  # held_back record of the latest dropped reply (late transcript is added to it)
 
     def mic_cb(indata, frames, t, status):
         data = bytes(indata)
@@ -639,6 +713,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 human_noted = confirm_noted = False
                 waiting = False  # Priya asked a question and the retailer has not spoken since: she stays quiet
                 turn_held = None  # whether the model turn in progress is held back (decided when it starts)
+                gate = ReplyGate(SUMMARY_HOLD_S, loop.time)  # one summary reply after tool calls
+                gates.append(gate)
                 while True:
                     async for msg in live.receive():
                         sc = msg.server_content
@@ -646,9 +722,11 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             if sc.interrupted:  # barge-in: drop queued audio
                                 while not playback.empty():
                                     playback.get_nowait()
+                                gate.interrupt()
                             if sc.input_transcription and sc.input_transcription.text:
                                 user_buf.append(sc.input_transcription.text)
                                 hangup_at[0] = None
+                                gate.fallback = gate.dropped_at = None  # the retailer is talking: too late for it
                                 waiting = False
                                 if not counted:
                                     session.note_user_turn()
@@ -675,18 +753,27 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             if (sc.output_transcription and sc.output_transcription.text) or sc.model_turn:
                                 if turn_held is None:
                                     turn_held = waiting
-                            if sc.output_transcription and sc.output_transcription.text:
-                                agent_buf.append(sc.output_transcription.text)
                             if sc.model_turn and not turn_held:  # a held-back turn is never played
                                 for p in sc.model_turn.parts or []:
                                     if p.inline_data and p.inline_data.data:
-                                        playback.put_nowait(p.inline_data.data)
+                                        for chunk in gate.add_audio(p.inline_data.data):
+                                            playback.put_nowait(chunk)
+                            if sc.output_transcription and sc.output_transcription.text:
+                                if turn_held:
+                                    agent_buf.append(sc.output_transcription.text)
+                                elif (late := gate.add_text(sc.output_transcription.text)) and dropped_rec:
+                                    dropped_rec[-1]["text"] += late
                             if sc.turn_complete:
+                                if not turn_held:
+                                    chunks, text = gate.finish()
+                                    for chunk in chunks:
+                                        playback.put_nowait(chunk)
+                                    agent_buf.append(text)
                                 held, turn_held = bool(turn_held), None
                                 if user_buf:
                                     on_event("user_transcript", {"text": "".join(user_buf).strip()})
                                 if held:  # extra reply after her question: not heard, so not checked or counted
-                                    if agent_buf:
+                                    if "".join(agent_buf).strip():
                                         session.held_back.append({"turn": session.user_turns,
                                                                   "text": "".join(agent_buf).strip()})
                                         on_event("held_back", {"text": "".join(agent_buf).strip()})
@@ -696,7 +783,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                         done.set()
                                         return
                                     continue
-                                if agent_buf:
+                                if "".join(agent_buf).strip():
                                     on_event("agent_transcript", {"text": "".join(agent_buf).strip()})
                                     session.note_agent_text("".join(agent_buf))
                                 said = "".join(agent_buf)
@@ -731,17 +818,38 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                 if (delay := hangup_delay(session, said)) is not None:  # fallback only
                                     hangup_at[0] = loop.time() + delay
                         if msg.tool_call:
+                            dropped = ""
+                            if not turn_held:  # what she said in the same breath as the call is not played
+                                heard_text, dropped = gate.tool_call()
+                                agent_buf.append(heard_text)
+                                if dropped.strip():
+                                    rec_d = {"turn": session.user_turns, "text": dropped, "why": "spoken_with_tool_call"}
+                                    session.held_back.append(rec_d)
+                                    dropped_rec[:] = [rec_d]
+                                    on_event("held_back", {"text": dropped.strip()})
                             responses = []
-                            for fc in msg.tool_call.function_calls or []:
+                            calls = list(msg.tool_call.function_calls or [])
+                            for i, fc in enumerate(calls):
                                 args = dict(fc.args or {})
                                 result = session.call_tool(fc.name, args)
                                 on_event("tool", {"name": fc.name, "args": args, "result": result})
+                                if dropped.strip() and i == len(calls) - 1:
+                                    result = {**result, "retailer_heard": NOT_HEARD_NOTE}
                                 responses.append(types.FunctionResponse(id=fc.id, name=fc.name, response=result))
                             await live.send_tool_response(function_responses=responses)
 
             async def watchdog():
                 while not done.is_set():
                     await asyncio.sleep(0.5)
+                    if gates and (fb := gates[0].due_fallback()):  # dropped reply + silence: play it after all
+                        audio, text = fb
+                        for chunk in audio:
+                            playback.put_nowait(chunk)
+                        if dropped_rec:
+                            dropped_rec[-1]["why"] = "played_after_silence"
+                        if text.strip():
+                            on_event("agent_transcript", {"text": text.strip()})
+                            session.note_agent_text(text)
                     if hangup_at[0] is not None and loop.time() - last_voice[0] < 2:
                         hangup_at[0] = max(hangup_at[0], loop.time() + HANGUP_AFTER_S)  # the retailer is talking
                     if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
@@ -752,6 +860,14 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
             tasks = [asyncio.create_task(c) for c in (send_mic(), play(), receive(), watchdog())]
             try:
                 await done.wait()
+                if gates and gates[0].fallback:  # the call ended right after a dropped reply (e.g. goodbye + end_call)
+                    audio, text = gates[0].fallback
+                    gates[0].fallback = None
+                    for chunk in audio:
+                        playback.put_nowait(chunk)
+                    if text.strip():
+                        on_event("agent_transcript", {"text": text.strip()})
+                        session.note_agent_text(text)
                 for _ in range(100):  # let the goodbye finish playing (at most ~20 s)
                     if playback.empty():
                         break
