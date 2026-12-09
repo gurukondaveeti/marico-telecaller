@@ -462,6 +462,9 @@ def _replay(monkeypatch, session, script):
         async def send_tool_response(self, **k): pass
         async def receive(self):
             for m in script:
+                if isinstance(m, BaseException):  # the connection drops here
+                    script_done.set()
+                    raise m
                 yield m
                 await asyncio.sleep(0)
             script_done.set()
@@ -471,7 +474,7 @@ def _replay(monkeypatch, session, script):
         async def __aenter__(self): return _Live()
         async def __aexit__(self, *a): return False
 
-    monkeypatch.setattr(voice_agent, "_client", lambda: NS(aio=NS(live=NS(connect=lambda **k: _Connect()))))
+    monkeypatch.setattr(voice_agent, "_client", lambda **kw: NS(aio=NS(live=NS(connect=lambda **k: _Connect()))))
     monkeypatch.setattr(voice_agent, "print", lambda *a, **k: None, raising=False)
 
     async def go():
@@ -543,3 +546,64 @@ def test_command_line_entry_points_exist():
     """run_text was lost in 352610a and `python voice_agent.py --mode text` crashed."""
     import voice_agent
     assert callable(voice_agent.run_text) and callable(voice_agent.run_voice) and callable(voice_agent.main)
+
+
+def test_retry_then_success_and_fallback_model():
+    from voice_agent import ModelUnavailable, generate_with_retry
+    import pytest
+
+    class Flaky:
+        def __init__(self, fail_models, fail_times):
+            self.fail_models, self.fail_times, self.calls = fail_models, fail_times, []
+            self.models = self
+        def generate_content(self, model, contents, config):
+            self.calls.append(model)
+            if model in self.fail_models and self.calls.count(model) <= self.fail_times:
+                raise RuntimeError("503 UNAVAILABLE: model is experiencing high demand")
+            return "ok:" + model
+    events = []
+    c = Flaky({"main"}, 2)
+    assert generate_with_retry(c, "main", [], None, fallback="lite", delays=(0.0, 0.0),
+                               on_event=lambda k, d: events.append(d)) == "ok:main"
+    assert c.calls == ["main", "main", "main"] and len(events) == 2
+    c = Flaky({"main"}, 99)
+    assert generate_with_retry(c, "main", [], None, fallback="lite", delays=(0.0,)) == "ok:lite"
+    c = Flaky({"main", "lite"}, 99)
+    with pytest.raises(ModelUnavailable):
+        generate_with_retry(c, "main", [], None, fallback="lite", delays=(0.0,))
+
+
+def test_voice_connection_drop_books_a_callback_and_logs_the_call(monkeypatch, tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    script = [
+        _msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(heard="Avunandi."),
+        ConnectionError("1006 connection closed abnormally"),
+    ]
+    played, rec = _replay(monkeypatch, s, script)
+    assert rec["outcome"] == "TECHNICAL_FAILURE_CALLBACK" and "1006" in rec["technical_failure"]
+    assert "TECHNICAL_FAILURE" in (tmp_path / "callbacks.jsonl").read_text(encoding="utf-8")
+
+
+def test_live_connect_retries_a_busy_server(monkeypatch):
+    import asyncio
+    import voice_agent
+    monkeypatch.setattr(voice_agent, "LIVE_CONNECT_RETRY_S", (0.0, 0.0))
+    attempts = []
+
+    class CM:
+        async def __aenter__(self):
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise RuntimeError("503 UNAVAILABLE")
+            return "live"
+        async def __aexit__(self, *a):
+            return False
+
+    from types import SimpleNamespace as NS
+    client = NS(aio=NS(live=NS(connect=lambda **k: CM())))
+
+    async def go():
+        async with voice_agent._live_connect(client, "m", None, lambda *a: None) as live:
+            return live
+    assert asyncio.run(go()) == "live" and len(attempts) == 3

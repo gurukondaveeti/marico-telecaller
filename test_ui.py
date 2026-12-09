@@ -94,13 +94,35 @@ def test_dnc_and_unknown_are_refused(tmp_path):
     assert c.post("/api/call/hangup").status_code == 409
 
 
-def test_model_error_is_shown_and_call_can_end(tmp_path):
+def test_model_error_is_shown_and_call_can_end(tmp_path, monkeypatch):
+    """Gemini busy (429/503) beyond retries and the fallback model: no error page. The retailer gets the apology
+    line, a callback is booked, the call is logged; the console shows the retries and the failure."""
+    import voice_agent
+    monkeypatch.setattr(voice_agent, "RETRY_DELAYS_S", (0.0,))
     c = _app(tmp_path, boom=True)
     r = c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
-    assert r.status_code == 502 and "429" in r.json()["detail"]
+    assert r.status_code == 200 and "technical problem" in r.json()["reply"]
     ev = c.get("/api/events").json()["events"]
+    assert sum(e["kind"] == "retry" for e in ev) == 4                       # 2 tries x (main + fallback model)
     assert any(e["kind"] == "error" and "429" in e["data"]["message"] for e in ev)
-    assert c.post("/api/call/hangup").json()["outcome"] == "NO_ORDER"
+    ended = [e for e in ev if e["kind"] == "call_ended"]
+    assert ended and ended[0]["data"]["outcome"] == "TECHNICAL_FAILURE_CALLBACK"
+    assert "TECHNICAL_FAILURE" in (tmp_path / "callbacks.jsonl").read_text(encoding="utf-8")
+
+
+def test_bad_request_is_not_retried(tmp_path):
+    from voice_agent import generate_with_retry
+
+    class Bad:
+        class models:
+            calls = 0
+            @staticmethod
+            def generate_content(**kw):
+                Bad.models.calls += 1
+                raise ValueError("400 INVALID_ARGUMENT: bad schema")
+    with pytest.raises(ValueError):
+        generate_with_retry(Bad(), "m", [], None, delays=(0.0,))
+    assert Bad.models.calls == 1
 
 
 def test_broken_output_files_do_not_break_the_page(tmp_path):

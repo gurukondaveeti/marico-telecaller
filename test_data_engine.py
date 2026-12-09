@@ -770,3 +770,41 @@ def test_spoken_readback_with_the_total_counts_no_second_readback(tmp_path):
     s.note_agent_text("Set Wet 10 pieces, total 1,760 rupaye. Confirm?")
     s.note_user_turn("haan ji")
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+
+
+def test_next_call_picks_up_a_call_that_dropped_with_an_open_cart(tmp_path):
+    """guru: if the call is cut and the retailer is called again, does Priya remember? Now yes (gated)."""
+    from data_engine import CallSession, DataStore, SAFE_LINES
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.verified = True
+    s.note_user_turn("Set Wet deo 4 piece")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})["ok"]
+    line = s.technical_failure("voice connection: 1006")
+    assert line == SAFE_LINES["Hindi"] and s.ended and s.outcome == "TECHNICAL_FAILURE_CALLBACK"
+    rec = s.close()
+    assert rec["open_cart"][0]["sku_id"] == "P015"
+    stock_before = store.stock("R002", "P015")
+    s2 = CallSession(store, "R002")
+    assert "previous_call" not in s2.brief["public"]                       # never before verification
+    s2.note_user_turn("Haan ji, main hi hoon")
+    v = s2.call_tool("verify_retailer_identity", {"is_verified": True})
+    assert v["previous_call"]["open_cart"] == [{"sku_id": "P015", "product": "Set Wet Deodorant 150 ml", "qty": 4}]
+    assert not s2.cart and store.stock("R002", "P015") == stock_before       # nothing ordered automatically
+    s2.close()
+    s3 = CallSession(store, "R002")                                         # that call ended normally
+    s3.note_user_turn("haan")
+    assert "previous_call" not in s3.call_tool("verify_retailer_identity", {"is_verified": True})
+
+
+def test_technical_failure_keeps_a_placed_order(tmp_path):
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.verified = True
+    s.note_user_turn("Set Wet deo 4 piece")
+    s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    s.call_tool("get_cart_summary")
+    s.note_user_turn("haan confirm")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    s.technical_failure("text model unavailable")
+    assert s.outcome == "ORDER_PLACED" and s.close()["open_cart"] == []

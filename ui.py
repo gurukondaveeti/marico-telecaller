@@ -128,7 +128,10 @@ class Console:
         client = self.client_factory() if self.client_factory else None
         self.agent = TextAgent(self.session, client=client, model=self.text_model, on_event=self.emit)
         with self.lock:
-            return self.agent.opening()
+            reply = self.agent.opening()
+        if self.session.ended:  # e.g. the model was unavailable: apology shown, callback booked
+            self.emit("call_ended", self.session.close())
+        return reply
 
     def say(self, text: str) -> str:
         if not self._busy() or self.mode != "text" or self.agent is None:
@@ -378,6 +381,7 @@ async function poll(){try{const r=await api("/api/events?after="+after);for(cons
   else if(e.kind==="held_back")addSys("Held back, not played to the retailer: "+e.data.text);
   else if(e.kind==="call_started"){$("transcript").innerHTML="";$("tools").innerHTML="";addSys(`Call started (${d.mode}, ${d.model})`)}
   else if(e.kind==="call_ended"){addSys(`Call ended: ${d.outcome||""}${d.order_id?" · "+d.order_id:""}`);refreshSide()}
+  else if(e.kind==="retry")addSys(`Gemini busy (${d.error}), retrying ${d.model}, attempt ${d.attempt}`,"warn")
   else if(e.kind==="error")addSys(d.message,"bad")}
  renderState(r.state)}catch(err){}setTimeout(poll,700)}
 async function refreshSide(){const k=await api("/api/kpis");

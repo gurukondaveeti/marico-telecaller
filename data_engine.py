@@ -378,6 +378,34 @@ class DecisionEngine:
         return None
 
     # Brief -----------------------------------------------------------------
+    RESUME_OUTCOMES = {"TECHNICAL_FAILURE_CALLBACK", "ABANDONED_WITH_CART"}
+
+    def last_call(self, rid: str, within_days: int = 3) -> dict | None:
+        """The retailer's latest call if it ended before finishing (connection/model failure, or hung up with an
+        unconfirmed cart) in the last few days, so the next call can pick up where it stopped. Gated: told to the
+        agent only after identity is verified."""
+        path = self.s.out_dir / "call_log.jsonl"
+        if not path.exists():
+            return None
+        last = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("retailer_id") == rid:
+                last = rec
+        if not last or last.get("outcome") not in self.RESUME_OUTCOMES:
+            return None
+        try:
+            ended = datetime.fromisoformat(str(last.get("ended_at")))
+        except ValueError:
+            return None
+        if (datetime.now() - ended).days >= within_days:
+            return None
+        return {"call_id": last["call_id"], "ended_at": last["ended_at"], "outcome": last["outcome"],
+                "open_cart": [{k: l.get(k) for k in ("sku_id", "product", "qty")} for l in last.get("open_cart") or []]}
+
     def build_brief(self, rid: str) -> dict:
         """Pre-call brief. 'public' is safe to say before identity is verified; 'gated' is released to
         the agent only by verify_retailer_identity(True) (CS15)."""
@@ -400,10 +428,28 @@ class DecisionEngine:
                 "typical_order_value_inr": r.get("Typical_Order_Value_INR"),
                 "purchase_frequency_days": r.get("Purchase_Frequency_Days"),
                 "recommendations": self.recommendations(rid),
+                "previous_call": self.last_call(rid),
             },
             "escalation_rules": ESCALATION_RULES,
         }
 
+
+# Said (text) or shown when the model or the connection fails beyond retries (CallSession.technical_failure).
+SAFE_LINES = {
+    "English": "Sorry, we have a technical problem on our side. We will call you back shortly. Thank you.",
+    "Hindi": "Maaf kijiye, hamari taraf technical problem aa gayi hai. Hum aapko thodi der mein dobara call karenge. "
+             "Dhanyavaad.",
+    "Telugu": "Kshaminchandi andi, maa vaipu technical samasya vachindi. Konchem sepatlo malli call chestamu. "
+              "Dhanyavaadalu.",
+    "Tamil": "Mannikkavum, engal pakkam technical prachanai. Konjam neram kazhithu thirumbi azhaikkirom. Nandri.",
+    "Kannada": "Kshamisi, nammalli technical samasye aagide. Swalpa hottinalli matte call maadteevi. Dhanyavaadagalu.",
+    "Marathi": "Maaf kara, aamchya baajune technical adchan aali aahe. Aamhi thodya velaat parat call karu. Dhanyavaad.",
+    "Gujarati": "Maaf karjo, amari baju technical takleef aavi chhe. Ame thodi vaar ma pacho call karishu. Aabhar.",
+    "Bengali": "Dukkhito, amader dike ekta technical somossa hoyeche. Amra kichukkhoner moddhe abar phone korbo. "
+               "Dhonnobad.",
+    "Malayalam": "Kshamikkanam, njangalude bhagathu technical prashnam undu. Kurachu kazhinju thirichu vilikkam. "
+                 "Nanni.",
+}
 
 ESCALATION_RULES = [
     "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT for a person to verify; acknowledge; "
@@ -451,6 +497,7 @@ class CallSession:
     reply_timing: list = field(default_factory=list)  # voice: how long each reply was held before playing (ms)
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
+    technical_failure_reason: str | None = None  # set when Gemini / the connection failed and a callback was booked
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
@@ -621,7 +668,8 @@ class CallSession:
                                    "purchase history, orders or business details."}
         self.verified = True
         g = self.brief["gated"]
-        return {"ok": True, "verified": True, "recommendations": g["recommendations"],
+        prev = {"previous_call": g["previous_call"]} if g.get("previous_call") else {}
+        return {"ok": True, "verified": True, "recommendations": g["recommendations"], **prev,
                 "typical_order_value_inr": g["typical_order_value_inr"],
                 "instruction": "Ask permission for 2 minutes, then discuss replenishment using these lines. "
                                "Quote last quantities from the data, never invent them."}
@@ -1238,6 +1286,26 @@ class CallSession:
         """Retailer words asking for a person / sales rep in this call ('' if none)."""
         return " | ".join(t for _, t in self.user_texts if t and asks_for_human(t))
 
+    def technical_failure(self, reason: str) -> str:
+        """Gemini or the voice connection failed beyond retries. Books a callback (with any unconfirmed cart, so the
+        next call can pick it up), ends the call and returns the apology line to say/show in the call's language.
+        A placed order stays placed. Called by the runtime, never by the model."""
+        if self.technical_failure_reason is None:
+            self.technical_failure_reason = reason
+            open_cart = self._cart_lines()["lines"] if self.cart and not self.order_id else []
+            self.store.append_jsonl("callbacks", {
+                "callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+                "retailer_id": self.retailer_id, "preferred_time": "as soon as possible (system retry)",
+                "reason": "TECHNICAL_FAILURE: " + reason[:200], "language": self.language, "auto_logged": True,
+                "open_cart": open_cart, "order_id": self.order_id,
+                "created_at": datetime.now().isoformat(timespec="seconds")})
+            if self.outcome != "ORDER_PLACED":
+                self.outcome = "TECHNICAL_FAILURE_CALLBACK"
+            self.end_reason = "technical failure: " + reason[:120]
+            self.ended = True
+        lang = self.language or self.brief["public"]["language"]
+        return SAFE_LINES.get(lang, SAFE_LINES["English"])
+
     def close(self, outcome: str | None = None) -> dict:
         """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
         if self._logged:
@@ -1273,7 +1341,10 @@ class CallSession:
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations,
-               "held_back_replies": self.held_back, "reply_timing": self.reply_timing}
+               "held_back_replies": self.held_back, "reply_timing": self.reply_timing,
+               "technical_failure": self.technical_failure_reason,
+               # what was still open, so the next call to this retailer can pick it up (DecisionEngine.last_call)
+               "open_cart": self._cart_lines()["lines"] if self.cart and not self.order_id else []}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
