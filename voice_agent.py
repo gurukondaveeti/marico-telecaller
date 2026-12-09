@@ -478,10 +478,11 @@ def confirm_note(session: CallSession, text: str) -> str | None:
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Auto hang-up (voice). Only after an outcome, never while a question or a cancel is open,
-# and pushed back whenever the mic hears the retailer speaking.
+# Auto hang-up (voice). Only after an outcome, never while a cancel or an order change is open,
+# and pushed back whenever the mic hears the retailer speaking. Normally the call ends through end_call
+# right after Priya's goodbye; these timers are the fallback when the line just goes quiet.
 # ─────────────────────────────────────────────────────────────────────────────
-HANGUP_AFTER_S = 15
+HANGUP_AFTER_S = 8  # outcome reached and her last line was a closing line (no question): 8 s of silence ends it
 VOICE_LEVEL = 700  # RMS of 16-bit mic audio treated as speech; room noise is usually well below this
 
 
@@ -493,7 +494,91 @@ def mic_level(pcm16: bytes) -> float:
     return (sum(x * x for x in a) / len(a)) ** 0.5
 
 
-QUIET_AFTER_QUESTION_S = 45  # outcome reached, Priya asked "anything else?", and the line stays silent
+QUIET_AFTER_QUESTION_S = 15  # outcome reached, Priya asked "anything else?" and the line stays silent for 15 s
+
+# Silent line and call length (voice), see LineWatch.
+NO_REPLY_S = 10          # silence after Priya finished, before any outcome: ask once "can you hear me?"; again: end
+NO_REPLY_GOODBYE_S = 6   # time for her one-line goodbye before the runtime ends a silent call
+WRAP_UP_AFTER_S = 360    # 6 minutes: Priya is told to wrap up from her next reply (sent only in a quiet gap)
+HARD_STOP_S = 480        # 8 minutes: one short goodbye, then the call ends whatever is happening (noise, echo, loop)
+HARD_STOP_GOODBYE_S = 6
+QUIET_GAP_S = 2.0        # no speech-level sound for this long = the retailer is not talking
+
+NUDGE_NOTE = ("[Note: the line has been silent for a while. Ask once, very briefly and in the call's language, "
+              "whether they can hear you. Nothing else, no tools.]")
+NO_REPLY_NOTE = ("[Note: still no answer. Say one short line in the call's language: you will call back later, "
+                 "thank you. No question, no tools.]")
+WRAP_UP_NOTE = ("[Note: the call has run 6 minutes. From your next reply, wrap up: answer what they said in one "
+                "short line. If the cart has lines that are not confirmed, read them back with the total and ask "
+                "for a yes. Otherwise thank them, say goodbye and call end_call. Do not bring up new products.]")
+HARD_STOP_NOTE = ("[Note: the call must end now. Say one short goodbye in the call's language: someone will call "
+                  "back for anything still open. No question, no tools.]")
+
+
+class LineWatch:
+    """When the runtime must step in on a silent or overlong voice call. Pure: the voice loop reports what it
+    hears and asks check() every half second; tests drive it with a fake clock. It never acts while the retailer
+    is talking or while Priya is still speaking, except at the hard stop.
+      nudge     - no outcome timer running, the retailer has not answered NO_REPLY_S after Priya finished:
+                  she asks once whether they can hear her
+      no_reply  - still silent NO_REPLY_S after that: one-line goodbye, then the runtime ends the call (callback)
+      wrap_up   - WRAP_UP_AFTER_S into the call, in a quiet gap: she wraps up from her next reply (once)
+      hard_stop - HARD_STOP_S into the call: one short goodbye, whatever is happening (once)
+      cut       - HARD_STOP_GOODBYE_S after the hard stop: the line is cut
+    Words from the retailer (transcript) reset the silence checks; plain sound from the mic (which can be echo
+    or shop noise) only delays them."""
+
+    def __init__(self, now):
+        self.now = now
+        self.started = now()
+        self.priya_at = None   # last time Priya was speaking (her audio still playing)
+        self.spoke_at = None   # last retailer words (input transcript)
+        self.sound_at = self.started  # last speech-level sound on the mic
+        self.nudged_at = None
+        self.closing = False   # the no-reply goodbye is under way
+        self.wrapped = False
+        self.stopped_at = None
+
+    def retailer_spoke(self) -> None:
+        t = self.now()
+        self.spoke_at = self.sound_at = t
+        self.nudged_at, self.closing = None, False
+
+    def sound(self) -> None:
+        self.sound_at = self.now()
+
+    def priya_speaking(self) -> None:
+        self.priya_at = self.now()
+
+    def check(self, playing: bool, timer_armed: bool) -> str | None:
+        t = self.now()
+        elapsed = t - self.started
+        if self.stopped_at is not None:  # goodbye played (or given up on after twice the time): cut the line
+            waited = t - self.stopped_at
+            return "cut" if (waited >= HARD_STOP_GOODBYE_S and not playing) or waited >= 2 * HARD_STOP_GOODBYE_S \
+                else None
+        if elapsed >= HARD_STOP_S:
+            self.stopped_at = t
+            return "hard_stop"
+        if playing:
+            self.priya_at = t
+            return None
+        if not self.wrapped and elapsed >= WRAP_UP_AFTER_S and t - self.sound_at >= QUIET_GAP_S:
+            self.wrapped = True
+            return "wrap_up"
+        if timer_armed or self.closing or self.priya_at is None:
+            return None  # an outcome timer is running, a goodbye is under way, or she has not spoken yet
+        if self.spoke_at is not None and self.spoke_at > self.priya_at:
+            return None  # the retailer spoke last: it is Priya's turn, not a silent line
+        since = max(self.priya_at, self.sound_at, self.nudged_at or 0.0)
+        if t - since < NO_REPLY_S:
+            return None
+        if self.nudged_at is None:
+            self.nudged_at = t
+            return "nudge"
+        self.closing = True
+        return "no_reply"
+
 
 
 _HINDI_MARKERS = ("pichhli baar", "pichli baar", "kya main", "theek hai", "thik hai", "koi baat nahi", "aur kuch",
@@ -817,6 +902,9 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
     last_voice: list = [0.0]   # last time the mic heard speech-level sound (transcripts can lag by seconds)
     gates: list[ReplyGate] = []  # the receive loop's gate, shared with the watchdog
     dropped_rec: list[dict] = []  # held_back record of the latest dropped reply (late transcript is added to it)
+    watch = LineWatch(loop.time)  # silent line and call length
+    pending_end: list = [None]    # (kind, detail) for session.runtime_end once the line is cut
+    let_through: list = [False]   # a runtime note asked her to speak: play that turn even after her question
 
     def mic_cb(indata, frames, t, status):
         data = bytes(indata)
@@ -861,6 +949,9 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             if sc.input_transcription and sc.input_transcription.text:
                                 user_buf.append(sc.input_transcription.text)
                                 hangup_at[0] = None
+                                watch.retailer_spoke()
+                                if pending_end[0] and pending_end[0][0] == "NO_RESPONSE":
+                                    pending_end[0] = None  # they answered after all: the call goes on
                                 gate.fallback = gate.dropped_at = None  # the retailer is talking: too late for it
                                 waiting = False
                                 if not counted:
@@ -887,7 +978,7 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                         turn_complete=False)
                             if (sc.output_transcription and sc.output_transcription.text) or sc.model_turn:
                                 if turn_held is None:
-                                    turn_held = waiting
+                                    turn_held = waiting and not let_through[0]
                             if sc.model_turn and not turn_held:  # a held-back turn is never played
                                 for p in sc.model_turn.parts or []:
                                     if p.inline_data and p.inline_data.data:
@@ -899,7 +990,9 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                                 elif (late := gate.add_text(sc.output_transcription.text)) and dropped_rec:
                                     dropped_rec[-1]["text"] += late
                             if sc.turn_complete:
+                                let_through[0] = False
                                 if not turn_held:
+                                    watch.priya_speaking()
                                     chunks, text = gate.finish()
                                     for chunk in chunks:
                                         playback.put_nowait(chunk)
@@ -987,6 +1080,26 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             session.note_agent_text(text)
                     if hangup_at[0] is not None and loop.time() - last_voice[0] < 2:
                         hangup_at[0] = max(hangup_at[0], loop.time() + HANGUP_AFTER_S)  # the retailer is talking
+                    watch.sound_at = max(watch.sound_at, last_voice[0])
+                    act = watch.check(playing=not playback.empty(), timer_armed=hangup_at[0] is not None)
+                    if act:
+                        session.line_events.append({"at_s": round(loop.time() - watch.started, 1), "action": act})
+                        on_event("line", {"action": act})
+                    if act == "cut":
+                        done.set()
+                    elif act:
+                        note = {"nudge": NUDGE_NOTE, "no_reply": NO_REPLY_NOTE, "wrap_up": WRAP_UP_NOTE,
+                                "hard_stop": HARD_STOP_NOTE}[act]
+                        if act == "no_reply":
+                            pending_end[0] = ("NO_RESPONSE", "no answer after asking if they can hear")
+                            hangup_at[0] = loop.time() + NO_REPLY_GOODBYE_S
+                        elif act == "hard_stop":
+                            pending_end[0] = ("MAX_CALL_LENGTH", f"call reached {HARD_STOP_S // 60} minutes")
+                        speak_now = act != "wrap_up"  # wrap-up rides with the retailer's next words
+                        if speak_now:
+                            let_through[0] = True
+                        await live.send_client_content(turns=types.Content(role="user", parts=[types.Part(text=note)]),
+                                                       turn_complete=speak_now)
                     if hangup_at[0] is not None and loop.time() >= hangup_at[0] and playback.empty():
                         done.set()
                     if stop is not None and stop.is_set():  # hang-up from the demo UI
@@ -1006,6 +1119,8 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                 await done.wait()
                 if failed:
                     raise failed[0]
+                if pending_end[0]:  # the runtime cut a silent or overlong call: callback, reason in the log
+                    session.runtime_end(*pending_end[0])
                 if gates and gates[0].fallback:  # the call ended right after a dropped reply (e.g. goodbye + end_call)
                     audio, text = gates[0].fallback
                     gates[0].fallback = None

@@ -830,3 +830,36 @@ def test_technical_failure_keeps_a_placed_order(tmp_path):
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     s.technical_failure("text model unavailable")
     assert s.outcome == "ORDER_PLACED" and s.close()["open_cart"] == []
+
+
+def test_runtime_end_silent_line_books_a_callback_and_next_call_resumes(tmp_path):
+    from data_engine import CallSession, DataStore
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.verified = True
+    s.note_user_turn("Set Wet deo 4 piece")
+    assert s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})["ok"]
+    s.runtime_end("NO_RESPONSE", "no answer after asking if they can hear")
+    assert s.ended and s.outcome == "NO_RESPONSE_CALLBACK" and s.order_id is None
+    rec = s.close()
+    assert rec["runtime_end"] == "NO_RESPONSE" and rec["open_cart"][0]["sku_id"] == "P015"
+    cb = json.loads((tmp_path / "callbacks.jsonl").read_text(encoding="utf-8").splitlines()[-1])
+    assert cb["reason"].startswith("NO_RESPONSE") and cb["open_cart"][0]["qty"] == 4
+    s2 = CallSession(store, "R002")
+    s2.note_user_turn("haan ji, main hi hoon")
+    assert s2.call_tool("verify_retailer_identity", {"is_verified": True})["previous_call"]["open_cart"]
+
+
+def test_runtime_end_keeps_a_settled_call_as_it_was(tmp_path):
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.verified = True
+    s.note_user_turn("Set Wet deo 4 piece")
+    s.call_tool("update_cart", {"sku_id": "P015", "qty": 4, "unit": "piece", "action": "add"})
+    s.call_tool("get_cart_summary")
+    s.note_user_turn("haan confirm")
+    assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
+    s.runtime_end("MAX_CALL_LENGTH", "call reached 8 minutes")
+    assert s.outcome == "ORDER_PLACED" and s.runtime_end_kind == "MAX_CALL_LENGTH"
+    assert not (tmp_path / "callbacks.jsonl").exists()           # nothing open: no callback needed
+    assert s.close()["open_cart"] == []

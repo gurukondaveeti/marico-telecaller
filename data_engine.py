@@ -399,7 +399,8 @@ class DecisionEngine:
         return None
 
     # Brief -----------------------------------------------------------------
-    RESUME_OUTCOMES = {"TECHNICAL_FAILURE_CALLBACK", "ABANDONED_WITH_CART"}
+    RESUME_OUTCOMES = {"TECHNICAL_FAILURE_CALLBACK", "ABANDONED_WITH_CART", "NO_RESPONSE_CALLBACK",
+                       "MAX_CALL_LENGTH_CALLBACK"}
 
     def last_call(self, rid: str, within_days: int = 3) -> dict | None:
         """The retailer's latest call if it ended before finishing (connection/model failure, or hung up with an
@@ -519,6 +520,8 @@ class CallSession:
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
     technical_failure_reason: str | None = None  # set when Gemini / the connection failed and a callback was booked
+    runtime_end_kind: str | None = None  # NO_RESPONSE / MAX_CALL_LENGTH: the runtime ended the call itself
+    line_events: list = field(default_factory=list)  # voice: silence nudges, wrap-up note, hard stop (with call time)
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
@@ -1327,6 +1330,27 @@ class CallSession:
         lang = self.language or self.brief["public"]["language"]
         return SAFE_LINES.get(lang, SAFE_LINES["English"])
 
+    def runtime_end(self, kind: str, detail: str = "") -> None:
+        """The runtime ends the call by itself (never the model): NO_RESPONSE (the line stayed silent after "can you
+        hear me?") or MAX_CALL_LENGTH (hard stop). Books a callback when nothing settled the call yet or a cart is
+        still unconfirmed (saved as open_cart, so the next call can pick it up). A placed order stays placed; an
+        unconfirmed change to it is escalated by close() and the original order stands."""
+        if self.ended:
+            return
+        open_cart = self._cart_lines()["lines"] if self.cart and not self.order_id else []
+        if open_cart or not self.outcome:
+            self.store.append_jsonl("callbacks", {
+                "callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+                "retailer_id": self.retailer_id, "preferred_time": "next calling window (system retry)",
+                "reason": kind + (": " + detail[:200] if detail else ""), "language": self.language,
+                "auto_logged": True, "open_cart": open_cart, "order_id": self.order_id,
+                "created_at": datetime.now().isoformat(timespec="seconds")})
+        if not self.outcome:
+            self.outcome = kind + "_CALLBACK"
+        self.runtime_end_kind = kind
+        self.end_reason = kind.lower().replace("_", " ") + (": " + detail[:120] if detail else "")
+        self.ended = True
+
     def close(self, outcome: str | None = None) -> dict:
         """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
         if self._logged:
@@ -1364,6 +1388,7 @@ class CallSession:
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations,
                "held_back_replies": self.held_back, "reply_timing": self.reply_timing,
                "technical_failure": self.technical_failure_reason,
+               "runtime_end": self.runtime_end_kind, "line_events": self.line_events,
                # what was still open, so the next call to this retailer can pick it up (DecisionEngine.last_call)
                "open_cart": self._cart_lines()["lines"] if self.cart and not self.order_id else []}
         self.store.append_jsonl("call_log", rec)

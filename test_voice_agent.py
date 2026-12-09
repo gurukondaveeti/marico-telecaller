@@ -1,4 +1,5 @@
 """Offline test of the text-mode tool loop with a scripted fake model (no API key needed)."""
+import json
 from google.genai import types
 
 from data_engine import CallSession, DataStore
@@ -438,8 +439,9 @@ def _msg(**kw):
     return NS(server_content=sc, tool_call=tc)
 
 
-def _replay(monkeypatch, session, script):
-    """Runs run_voice against a scripted Live session. Returns (audio chunks played, call log)."""
+def _replay(monkeypatch, session, script, linger=0.3):
+    """Runs run_voice against a scripted Live session. Returns (audio chunks played, call log). The demo-UI
+    hang-up comes `linger` seconds after the script ends (longer to let the silence timers act first)."""
     import asyncio
     import sys
     from types import SimpleNamespace as NS
@@ -481,7 +483,7 @@ def _replay(monkeypatch, session, script):
         stop = asyncio.Event()
         async def stopper():
             await script_done.wait()
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(linger)
             stop.set()
         t = asyncio.create_task(stopper())
         rec = await voice_agent.run_voice(session.retailer_id, "fake-live", on_event=lambda *a: None,
@@ -607,3 +609,96 @@ def test_live_connect_retries_a_busy_server(monkeypatch):
         async with voice_agent._live_connect(client, "m", None, lambda *a: None) as live:
             return live
     assert asyncio.run(go()) == "live" and len(attempts) == 3
+
+
+# ── Silence timers, silent line, call length ─────────────────────────────────
+def test_silence_timers_are_8_and_15_seconds():
+    import voice_agent
+    assert voice_agent.HANGUP_AFTER_S == 8 and voice_agent.QUIET_AFTER_QUESTION_S == 15
+    assert voice_agent.WRAP_UP_AFTER_S == 360 and voice_agent.HARD_STOP_S == 480
+
+
+def test_line_watch_silent_line_asks_once_then_ends():
+    from voice_agent import NO_REPLY_S, LineWatch
+    clock = [0.0]
+    w = LineWatch(lambda: clock[0])
+    assert w.check(playing=False, timer_armed=False) is None        # she has not spoken yet
+    clock[0] = 1.0; assert w.check(playing=True, timer_armed=False) is None   # greeting playing
+    clock[0] = 1.0 + NO_REPLY_S - 1; assert w.check(False, False) is None
+    clock[0] = 1.0 + NO_REPLY_S; assert w.check(False, False) == "nudge"
+    clock[0] += 1; assert w.check(True, False) is None              # "can you hear me?" playing
+    clock[0] += NO_REPLY_S - 1; assert w.check(False, False) is None
+    clock[0] += 1; assert w.check(False, False) == "no_reply"
+    clock[0] += 30; assert w.check(False, False) is None            # goodbye under way: nothing more
+
+
+def test_line_watch_retailer_words_reset_and_noise_only_delays():
+    from voice_agent import NO_REPLY_S, LineWatch
+    clock = [0.0]
+    w = LineWatch(lambda: clock[0])
+    w.priya_speaking()
+    clock[0] = NO_REPLY_S; assert w.check(False, False) == "nudge"
+    clock[0] += 2; w.retailer_spoke()                                # "haan, boliye"
+    clock[0] += 3 * NO_REPLY_S; assert w.check(False, False) is None  # her turn now, not a silent line
+    w.priya_speaking()
+    clock[0] += NO_REPLY_S - 2; w.sound()                            # shop noise: delays, does not reset
+    clock[0] += 3; assert w.check(False, False) is None
+    clock[0] += NO_REPLY_S; assert w.check(False, False) == "nudge"   # asked again only after real words
+    w2 = LineWatch(lambda: clock[0]); w2.priya_speaking()
+    clock[0] += 5 * NO_REPLY_S
+    assert w2.check(False, timer_armed=True) is None                 # an outcome timer is running: it decides
+
+
+def test_line_watch_wrap_up_only_in_a_quiet_gap_and_hard_stop():
+    from voice_agent import HARD_STOP_GOODBYE_S, HARD_STOP_S, WRAP_UP_AFTER_S, LineWatch
+    clock = [0.0]
+    w = LineWatch(lambda: clock[0])
+    clock[0] = WRAP_UP_AFTER_S; w.retailer_spoke()                   # the retailer is talking at 6 minutes
+    assert w.check(False, False) is None
+    clock[0] += 1; w.sound()
+    assert w.check(True, False) is None                              # Priya talking: still no
+    clock[0] += 2.5
+    assert w.check(False, False) == "wrap_up"                        # quiet gap: wrap up from her next reply
+    assert w.check(False, False) is None                             # once only
+    clock[0] = HARD_STOP_S; w.retailer_spoke()
+    assert w.check(True, False) == "hard_stop"                       # whatever is happening
+    clock[0] += HARD_STOP_GOODBYE_S - 1; assert w.check(False, False) is None
+    clock[0] += 1; assert w.check(True, False) is None               # her goodbye still playing
+    assert w.check(False, False) == "cut"
+    w3 = LineWatch(lambda: clock[0]); start = clock[0]
+    clock[0] = start + HARD_STOP_S; assert w3.check(True, False) == "hard_stop"
+    clock[0] += 2 * HARD_STOP_GOODBYE_S; assert w3.check(True, False) == "cut"   # never waits forever
+
+
+def _fast_line_timers(monkeypatch, **over):
+    import voice_agent
+    vals = {"NO_REPLY_S": 0.6, "NO_REPLY_GOODBYE_S": 0.4, "HARD_STOP_S": 60.0, "HARD_STOP_GOODBYE_S": 0.4,
+            "WRAP_UP_AFTER_S": 50.0}
+    vals.update(over)
+    for k, v in vals.items():
+        monkeypatch.setattr(voice_agent, k, v)
+
+
+def test_voice_replay_silent_line_ends_with_a_callback(monkeypatch, tmp_path):
+    _fast_line_timers(monkeypatch)
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    script = [_msg(said="Namaskaram andi, idi Kumar Stores na andi?", audio=b"open"), _msg(done=True)]
+    _, rec = _replay(monkeypatch, s, script, linger=5.0)
+    assert [e["action"] for e in rec["line_events"]] == ["nudge", "no_reply"]
+    assert rec["outcome"] == "NO_RESPONSE_CALLBACK" and rec["runtime_end"] == "NO_RESPONSE"
+    cbs = [json.loads(l) for l in (tmp_path / "callbacks.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert cbs[-1]["reason"].startswith("NO_RESPONSE") and cbs[-1]["auto_logged"] is True
+
+
+def test_voice_replay_hard_stop_keeps_the_cart_for_a_callback(monkeypatch, tmp_path):
+    _fast_line_timers(monkeypatch, HARD_STOP_S=1.0, NO_REPLY_S=100.0)
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    s.verified = True
+    sku = s.engine.recommendations("R014")[0]["sku_id"]
+    script = [_msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+              _msg(heard="Avunu, 5 ivvandi."), _msg(tool=("update_cart", {"sku_id": sku, "qty": 5, "action": "add"})),
+              _msg(said="Sare andi.", audio=b"ok"), _msg(done=True)]
+    _, rec = _replay(monkeypatch, s, script, linger=5.0)
+    assert [e["action"] for e in rec["line_events"]] == ["hard_stop", "cut"]
+    assert rec["outcome"] == "MAX_CALL_LENGTH_CALLBACK" and s.order_id is None   # nothing placed unconfirmed
+    assert rec["open_cart"] and rec["open_cart"][0]["sku_id"] == sku

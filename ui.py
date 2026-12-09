@@ -381,6 +381,7 @@ async function poll(){try{const r=await api("/api/events?after="+after);for(cons
   else if(e.kind==="held_back")addSys("Held back, not played to the retailer: "+e.data.text);
   else if(e.kind==="call_started"){$("transcript").innerHTML="";$("tools").innerHTML="";addSys(`Call started (${d.mode}, ${d.model})`)}
   else if(e.kind==="call_ended"){addSys(`Call ended: ${d.outcome||""}${d.order_id?" · "+d.order_id:""}`);refreshSide()}
+  else if(e.kind==="line")addSys({nudge:"Line silent: Priya asks if they can hear her",no_reply:"Still silent: short goodbye, then the call ends with a callback",wrap_up:"6 minutes: Priya wraps up from her next reply",hard_stop:"8 minutes: one goodbye, then the call ends",cut:"Call ended by the time limit"}[e.data.action]||e.data.action,"warn");
   else if(e.kind==="retry")addSys(`Gemini busy (${d.error}), retrying ${d.model}, attempt ${d.attempt}`,"warn")
   else if(e.kind==="error")addSys(d.message,"bad")}
  renderState(r.state)}catch(err){}setTimeout(poll,700)}
