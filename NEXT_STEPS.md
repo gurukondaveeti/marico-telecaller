@@ -1,7 +1,7 @@
 # Next steps
 
 Done
-- Step 1: `data_engine.py` (data, decision engine, 9 guardrail tools).
+- Step 1: `data_engine.py` (data, decision engine, 10 guardrail tools).
 - Step 2: `voice_agent.py` (Gemini Live voice + text mode), cancel flow, language switching, false-claim guard. Live-tested in Hindi, Telugu and English with `live_smoke.py`.
 - Step 4a: `ui.py` demo console (`python ui.py`, then http://127.0.0.1:8000).
 

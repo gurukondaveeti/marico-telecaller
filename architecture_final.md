@@ -1,8 +1,8 @@
 # Final architecture (agreed 2026-12-07, guru's v-final + Claude amendments)
 
-Base: guru's final doc (posted in thread 2026-12-07 8:02 PM IST): L0 Excel->SQLite + outputs; L1 deterministic pre-call engine; L2 Gemini Live voice; L3 8 guardrail tools on server-side CallSession; L4 demo UI (transcript / cart / tool calls) + 19-scenario text harness; 5-lakh scale roadmap; build order data_engine -> voice_agent -> test_scenarios -> ui + docs.
+Base: guru's final doc (posted in thread 2026-12-07 8:02 PM IST): L0 Excel->SQLite + outputs; L1 deterministic pre-call engine; L2 Gemini Live voice; L3 guardrail tools on server-side CallSession (8 agreed here, 10 today: see below); L4 demo UI (transcript / cart / tool calls) + 19-scenario text harness; 5-lakh scale roadmap; build order data_engine -> voice_agent -> test_scenarios -> ui + docs.
 
-8 tools: verify_retailer_identity, search_sku_and_stock, update_cart, get_cart_summary, confirm_and_submit_order, schedule_callback, set_do_not_call, log_escalation_or_insight.
+10 tools (the 8 agreed on 2026-12-07, plus cancel_order and end_call added in Step 2): verify_retailer_identity, search_sku_and_stock, update_cart, get_cart_summary, confirm_and_submit_order, schedule_callback, set_do_not_call, log_escalation_or_insight, cancel_order, end_call.
 
 Amendments (Claude, built into Step 1):
 1. confirm_and_submit_order hard-gated: requires get_cart_summary after last cart mutation (covers CS17).

@@ -42,7 +42,7 @@ Outputs: `outputs/orders/*.json` (OMS), `callbacks`, `escalations`, `insights`, 
 - Change of quantity is an update, not an add, so 10 then 15 means 15 (CS04).
 - Cross-sell revealed only after the first cart line, offered once.
 - Confirm needs a read-back of the latest cart and an explicit yes (CS17), and the yes must be the retailer's own words spoken after the read-back: a "yes" the model says itself is refused. end_call needs the retailer to have spoken after the outcome (or said goodbye).
-- One spoken reply per retailer utterance (voice and text): once Priya has asked a question, any further reply the model produces after a tool result is held back (logged as held_back_replies, never played) until the retailer speaks.
+- One summary reply after tool calls (voice and text): whatever Priya says in the same breath as a tool call is not played; the retailer hears only the reply made after the last tool result, which sums up every result once. Dropped speech is logged as held_back_replies and the wait before each reply as reply_timing (voice, at most PRIYA_SUMMARY_HOLD_S).
 - Second unclear input escalates to a human callback (CS18). DNC is persisted immediately (CS16).
 - Cancellation is two-step and server-owned: the agent must ask why and how to improve; an open request is completed and flagged at hang-up.
 - A placed order can be changed in place (only the lines the retailer mentions), then read back and re-confirmed as the same order with a revision number; the call ends through end_call once the retailer says that is all.
