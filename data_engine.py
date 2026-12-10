@@ -21,7 +21,7 @@ import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -283,39 +283,341 @@ def _parse_window(w: str) -> tuple[time, time] | None:
     return time(a, b), time(c, d)
 
 
+def _median(values) -> float:
+    vals = sorted(v for v in values if v)
+    return vals[len(vals) // 2] if vals else 0
+
+
+def value_weight(order_value, order_median, monthly_sales, sales_median) -> float:
+    """How valuable a retailer is, relative to the median retailer (1.0 = median).
+    Blends the typical order (what this call can win) with estimated monthly sales (how big the
+    outlet is). Either figure missing -> the other alone; both missing -> 1.0."""
+    parts = []
+    if order_value and order_median:
+        parts.append(order_value / order_median)
+    if monthly_sales and sales_median:
+        parts.append(monthly_sales / sales_median)
+    return sum(parts) / len(parts) if parts else 1.0
+
+
+# ── Follow-ups: who acts on each callback, and by when ───────────────────────
+# Two lanes (guru, 2026-12-10). AI_REDIAL: Priya calls again (line cut, time limit, silent line, unconfirmed cart,
+# "call me later"); due callbacks go to the top of her call queue, done when she reaches the retailer, handed to a
+# person after MAX_REDIAL_ATTEMPTS failed tries. HUMAN: the sales team of the retailer's distributor follows up
+# (sales rep wanted, half-done cancel, unsaved order change, a language Priya cannot serve), plus complaint checks
+# and discount notes, which never promise the retailer a call. The Excel has no rep names, so the owner is the
+# distributor's sales team; production maps it to a named rep in the CRM. Status changes are appended to
+# callback_status.jsonl (the callback records themselves are never rewritten).
+HUMAN_TRIGGERS = ("CANCEL_NOT_COMPLETED", "ORDER_CHANGE_NOT_CONFIRMED", "SALES_REP_REQUESTED", "REDIALS_FAILED")
+BEFORE_DISPATCH_H = 2      # a half-done cancel or unsaved change must be checked before the order ships
+CHECK_DUE_H = 24           # complaint checks and discount notes
+MAX_REDIAL_ATTEMPTS = 3
+OPEN_STATES = ("OPEN", "IN_PROGRESS", "ATTEMPT_FAILED")
+CLOSED_STATES = ("DONE", "CANCELLED", "HANDED_TO_HUMAN")
+_HUMAN_WORDS = re.compile(r"\b(rep|representative|sales|human|person|manager|team|executive|salesman|language)\b", re.I)
+_DAY_AFTER = re.compile(r"\b(day after|parso|parson)\b", re.I)
+_TOMORROW = re.compile(r"\b(tomorrow|tmrw|kal|naale|nalai|naalai|repu|udya|kaal|agle din)\b", re.I)
+_EVENING = re.compile(r"\b(evening|shaam|sham|saam|night|raat|malai|sanje|saayantram|sayantram|sandhya)\b", re.I)
+_MORNING = re.compile(r"\b(morning|subah|subha|kaalai|beligge|udayam|sakali|sakaale)\b", re.I)
+_AFTERNOON = re.compile(r"\b(afternoon|dopahar|dopehar|madhyanam|lunch)\b", re.I)
+
+
+def next_window_slot(now: datetime, window: str | None) -> datetime:
+    """The earliest moment at or after now inside the retailer's calling window (now if no window is known)."""
+    w = _parse_window(window or "")
+    if not w:
+        return now
+    start, end = datetime.combine(now.date(), w[0]), datetime.combine(now.date(), w[1])
+    if now < start:
+        return start
+    if now < end:
+        return now
+    return start + timedelta(days=1)
+
+
+def in_window(when: datetime, window: str | None) -> bool:
+    w = _parse_window(window or "")
+    return bool(w and w[0] <= when.time() < w[1])
+
+
+def parse_callback_time(text: str, now: datetime) -> datetime | None:
+    """The time a retailer asked to be called, from free text: 'after 5 PM', 'kal 11 baje', 'tomorrow evening',
+    'in 2 hours', '17:30'. None when it names no time at all ('later', 'jab free ho'). A bare hour of 1-7 is
+    afternoon/evening (a shop's day), 8-11 is morning, unless the words say otherwise."""
+    t = str(text or "").lower()
+    if not t.strip():
+        return None
+    if (m := re.search(r"(\d{1,2})\s*(hours?|hrs?|ghante|ghanta|gante)\b", t)):
+        return now + timedelta(hours=int(m.group(1)))
+    if (m := re.search(r"(\d{1,3})\s*(minutes?|mins?|minat|nimisham)\b", t)):
+        return now + timedelta(minutes=int(m.group(1)))
+    days = 2 if _DAY_AFTER.search(t) else 1 if _TOMORROW.search(t) else 0
+    hour = minute = None
+    for m in re.finditer(r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?\s?m\.?|p\.?\s?m\.?)?(?![\d])", t):
+        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        if h > 23 or mi > 59:
+            continue
+        ampm = (m.group(3) or "").replace(".", "").replace(" ", "")
+        if ampm == "pm" and h < 12:
+            h += 12
+        elif ampm == "am" and h == 12:
+            h = 0
+        elif not ampm and h < 12 and (_EVENING.search(t) or _AFTERNOON.search(t)
+                                      or (h <= 7 and not _MORNING.search(t))):
+            h += 12
+        hour, minute = h, mi
+        break
+    if hour is None:
+        if _EVENING.search(t):
+            hour, minute = 17, 0
+        elif _AFTERNOON.search(t):
+            hour, minute = 14, 0
+        elif _MORNING.search(t):
+            hour, minute = 10, 0
+        elif days:
+            return None  # "tomorrow" with no time: the caller uses the retailer's window that day
+        else:
+            return None
+    when = datetime.combine(now.date() + timedelta(days=days), time(hour, minute))
+    if not days and when <= now:
+        when += timedelta(days=1)
+    return when
+
+
+class FollowUps:
+    """Reads callbacks (+ complaint checks and discount notes from escalations) with their current owner, due
+    time and status; changes status; feeds the call queue and the console."""
+
+    def __init__(self, store: DataStore):
+        self.s = store
+
+    def _jsonl(self, name: str) -> list[dict]:
+        p = self.s.out_dir / f"{name}.jsonl"
+        if not p.exists():
+            return []
+        out = []
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return out
+
+    # booking -------------------------------------------------------------------------------------------
+    def owner_for(self, rid: str, lane: str) -> str:
+        if lane != "HUMAN":
+            return "Priya (AI redial)"
+        r = self.s.retailer(rid) or {}
+        return f"Sales team {r.get('Distributor_ID') or '?'}" + (f" ({r['City']})" if r.get("City") else "")
+
+    def plan(self, rid: str, lane: str, trigger: str, preferred_time: str, now: datetime | None = None) -> dict:
+        """Owner and due time for a new callback. A time the retailer named is kept even outside their calling
+        window (flagged); otherwise the next slot in their window. A half-done cancel or unsaved change is due
+        within BEFORE_DISPATCH_H hours."""
+        now = now or datetime.now()
+        window = (self.s.retailer(rid) or {}).get("Preferred_Calling_Window")
+        asked = parse_callback_time(preferred_time, now)
+        if lane == "HUMAN" and trigger in ("CANCEL_NOT_COMPLETED", "ORDER_CHANGE_NOT_CONFIRMED"):
+            due = now + timedelta(hours=BEFORE_DISPATCH_H)
+        elif asked:
+            due = asked
+        elif _TOMORROW.search(str(preferred_time or "")):  # "tomorrow", no time: their window opens tomorrow
+            w = _parse_window(window or "")
+            due = datetime.combine((now + timedelta(days=1)).date(), w[0]) if w else now + timedelta(days=1)
+        else:
+            due = next_window_slot(now, window)
+        return {"lane": lane, "owner": self.owner_for(rid, lane), "due_at": due.isoformat(timespec="minutes"),
+                "outside_window": bool(asked and _parse_window(window or "") and not in_window(asked, window)),
+                "time_understood": bool(asked) or not str(preferred_time or "").strip()
+                                   or preferred_time.startswith("as soon as possible"),
+                "status": "OPEN"}
+
+    def notify(self, item: dict, summary: str) -> None:
+        """Tells the owner (console + notifications.jsonl; email / WhatsApp / CRM task in production)."""
+        self.s.append_jsonl("notifications", {
+            "id": "NTF-" + uuid.uuid4().hex[:6].upper(), "to": item.get("owner"), "follow_up_id": item.get("id"),
+            "retailer_id": item.get("retailer_id"), "due_at": item.get("due_at"), "summary": summary[:300],
+            "channel": "console (email / WhatsApp / CRM task in production)",
+            "at": datetime.now().isoformat(timespec="seconds")})
+
+    # status --------------------------------------------------------------------------------------------
+    def set_status(self, fid: str, status: str, by: str = "sales team", note: str = "", call_id: str | None = None,
+                   due_at: str | None = None) -> dict:
+        status = str(status).upper()
+        if status not in OPEN_STATES + CLOSED_STATES:
+            raise ValueError(f"unknown status {status}")
+        rec = {"id": fid, "status": status, "by": by, "note": note[:300], "call_id": call_id,
+               "at": datetime.now().isoformat(timespec="seconds")}
+        if due_at:
+            rec["due_at"] = due_at
+        self.s.append_jsonl("callback_status", rec)
+        return rec
+
+    def all(self) -> list[dict]:
+        log: dict[str, list] = {}
+        for u in self._jsonl("callback_status"):
+            log.setdefault(u.get("id"), []).append(u)
+        items = []
+        for c in self._jsonl("callbacks"):
+            lane = c.get("lane") or ("HUMAN" if c.get("trigger") in HUMAN_TRIGGERS
+                                     or _HUMAN_WORDS.search(str(c.get("reason") or "")) else "AI_REDIAL")
+            items.append({"id": c.get("callback_id"), "kind": "CALLBACK", "retailer_id": c.get("retailer_id"),
+                          "lane": lane, "owner": c.get("owner") or self.owner_for(c.get("retailer_id"), lane),
+                          "due_at": c.get("due_at") or str(c.get("created_at") or "")[:16],
+                          "reason": c.get("reason"), "preferred_time": c.get("preferred_time"),
+                          "booked_by": c.get("booked_by") or "agent", "outside_window": c.get("outside_window", False),
+                          "open_cart": c.get("open_cart") or [], "order_id": c.get("order_id"),
+                          "call_id": c.get("call_id"), "created_at": c.get("created_at"), "language": c.get("language")})
+        for e in self._jsonl("escalations"):
+            if e.get("type") not in ("COMPLAINT", "DISCOUNT_REQUEST"):
+                continue
+            try:
+                due = (datetime.fromisoformat(str(e.get("at"))) + timedelta(hours=CHECK_DUE_H)).isoformat(timespec="minutes")
+            except ValueError:
+                due = str(e.get("at") or "")[:16]
+            items.append({"id": e.get("id"), "kind": "COMPLAINT_CHECK" if e["type"] == "COMPLAINT" else "DISCOUNT_NOTE",
+                          "retailer_id": e.get("retailer_id"), "lane": "HUMAN",
+                          "owner": self.owner_for(e.get("retailer_id"), "HUMAN"), "due_at": due,
+                          "reason": e.get("details") or e.get("retailer_words") or e["type"],
+                          "retailer_words": e.get("retailer_words"), "preferred_time": None, "booked_by": "agent",
+                          "outside_window": False, "open_cart": [], "order_id": None, "call_id": e.get("call_id"),
+                          "created_at": e.get("at"), "no_callback": True})
+        for it in items:
+            ups = log.get(it["id"], [])
+            it["status"] = ups[-1]["status"] if ups else "OPEN"
+            it["attempts"] = sum(u["status"] == "ATTEMPT_FAILED" for u in ups)
+            it["due_at"] = next((u["due_at"] for u in reversed(ups) if u.get("due_at")), it["due_at"])
+            it["history"] = [{k: u.get(k) for k in ("status", "by", "note", "at")} for u in ups]
+        return items
+
+    def open_items(self, rid: str | None = None, lane: str | None = None) -> list[dict]:
+        return [i for i in self.all() if i["status"] in OPEN_STATES and (rid is None or i["retailer_id"] == rid)
+                and (lane is None or i["lane"] == lane)]
+
+    def queue_state(self, now: datetime) -> dict[str, dict]:
+        """Per retailer: open AI redials due now / later, and whether a sales-team callback is open."""
+        st: dict[str, dict] = {}
+        for i in self.open_items():
+            if i["kind"] != "CALLBACK":
+                continue  # complaint checks and discount notes never hold or move a call
+            e = st.setdefault(i["retailer_id"], {"human": [], "due": [], "later": []})
+            if i["lane"] == "HUMAN":
+                e["human"].append(i)
+            else:
+                e["due" if str(i["due_at"]) <= now.isoformat(timespec="minutes") else "later"].append(i)
+        for e in st.values():
+            e["due"].sort(key=lambda x: str(x["due_at"]))
+            e["later"].sort(key=lambda x: str(x["due_at"]))
+        return st
+
+    def board(self, now: datetime | None = None) -> dict:
+        now = now or datetime.now()
+        stamp = now.isoformat(timespec="minutes")
+        names = {}
+
+        def view(i):
+            rid = i["retailer_id"]
+            if rid not in names:
+                r = self.s.retailer(rid) or {}
+                names[rid] = (r.get("Retailer_Name"), r.get("City"), r.get("Preferred_Calling_Window"))
+            n, city, win = names[rid]
+            return {**i, "retailer_name": n, "city": city, "calling_window": win,
+                    "overdue": i["status"] in OPEN_STATES and str(i["due_at"]) < stamp}
+
+        items = [view(i) for i in self.all()]
+        by_due = lambda i: str(i["due_at"])
+        return {"redial": sorted([i for i in items if i["lane"] == "AI_REDIAL" and i["status"] in OPEN_STATES], key=by_due),
+                "sales_team": sorted([i for i in items if i["lane"] == "HUMAN" and i["status"] in OPEN_STATES], key=by_due),
+                "closed": sorted([i for i in items if i["status"] in CLOSED_STATES],
+                                 key=lambda i: str((i["history"] or [{}])[-1].get("at")), reverse=True)[:8],
+                "now": stamp}
+
+    # after each call -----------------------------------------------------------------------------------
+    def on_call_closed(self, session: "CallSession") -> list[dict]:
+        """Updates the retailer's earlier AI redials after a call: reached -> DONE; not reached -> ATTEMPT_FAILED
+        and re-planned for the next window slot; the MAX_REDIAL_ATTEMPTS-th failure hands it to the sales team.
+        A do-not-call request cancels every open callback for the retailer. Callbacks booked in this call are
+        left alone."""
+        new_ids = {c["callback_id"] for c in session.callbacks_booked}
+        changed = []
+        dnc = session.outcome == "DO_NOT_CALL"
+        for i in self.open_items(session.retailer_id):
+            if i["id"] in new_ids or i["kind"] != "CALLBACK":
+                continue
+            if dnc:
+                changed.append(self.set_status(i["id"], "CANCELLED", "system", "retailer asked not to be called",
+                                               session.call_id))
+            elif i["lane"] != "AI_REDIAL":
+                continue
+            elif session.verified is True:
+                changed.append(self.set_status(i["id"], "DONE", "Priya", f"retailer reached in {session.call_id}",
+                                               session.call_id))
+            elif i["attempts"] + 1 >= MAX_REDIAL_ATTEMPTS:
+                self.set_status(i["id"], "ATTEMPT_FAILED", "Priya", "not reached", session.call_id)
+                changed.append(self.set_status(i["id"], "HANDED_TO_HUMAN", "system",
+                                               f"{MAX_REDIAL_ATTEMPTS} redials did not reach the retailer",
+                                               session.call_id))
+                session._system_callback("REDIALS_FAILED", f"{MAX_REDIAL_ATTEMPTS} redials did not reach the "
+                                                           f"retailer; first callback {i['id']}: {i['reason']}",
+                                         lane="HUMAN", force=True)
+            else:
+                window = (self.s.retailer(session.retailer_id) or {}).get("Preferred_Calling_Window")
+                nxt = next_window_slot(datetime.now() + timedelta(hours=1), window)
+                changed.append(self.set_status(i["id"], "ATTEMPT_FAILED", "Priya", "not reached", session.call_id,
+                                               due_at=nxt.isoformat(timespec="minutes")))
+        return changed
+
+
 class DecisionEngine:
     def __init__(self, store: DataStore):
         self.s = store
+        self.follow_ups = FollowUps(store)
 
     # When to call ----------------------------------------------------------
     def call_queue(self, now: datetime | None = None, respect_window: bool = True) -> list[dict]:
         """Callable retailers, most urgent first.
         urgency = (days since last order of anything / Purchase_Frequency_Days) x value weight,
-        value weight = Typical_Order_Value / median typical order value (so bigger outlets rank higher
-        at equal lateness). DNC retailers are never returned."""
+        value weight = average of (Typical_Order_Value / its median) and (Estimated_Monthly_Sales / its
+        median): the order at stake on this call and the size of the outlet's business, so bigger
+        outlets rank higher at equal lateness. A missing figure falls back to the other one.
+        DNC retailers are never returned.
+        Follow-ups come first: a retailer with an AI redial that is due goes to the top (earliest due first,
+        row["callback_due"]); a retailer whose redial is due later, or whose sales team follow-up is still open,
+        is held out until then, so Priya never calls over the sales team or before the time the retailer asked."""
         now = now or datetime.now()
+        follow = self.follow_ups.queue_state(now)
         rows = self.s.all("""SELECT r.Retailer_ID, r.Retailer_Name, r.City, r.Retailer_Segment,
-                                    p.Preferred_Calling_Window, p.Preferred_Language, p.Purchase_Frequency_Days,
+                                    r.Estimated_Monthly_Sales_INR, p.Preferred_Calling_Window,
+                                    p.Preferred_Language, p.Purchase_Frequency_Days,
                                     p.Typical_Order_Value_INR, p.Do_Not_Call_Flag,
                                     (SELECT MIN(Days_Since_Last_Order) FROM Purchase_History h
                                      WHERE h.Retailer_ID = r.Retailer_ID) AS days_since_any
                              FROM Retailer_Master r JOIN Retailer_Preferences p USING(Retailer_ID)""")
-        vals = sorted(r["Typical_Order_Value_INR"] or 0 for r in rows)
-        median = vals[len(vals) // 2] or 1
+        order_median = _median(r["Typical_Order_Value_INR"] for r in rows)
+        sales_median = _median(r["Estimated_Monthly_Sales_INR"] for r in rows)
         out = []
         for r in rows:
             if str(r["Do_Not_Call_Flag"]).strip().lower() == "yes":
                 continue
+            f = follow.get(r["Retailer_ID"])
+            if f and (f["human"] or (f["later"] and not f["due"])):
+                continue  # with the sales team, or the retailer asked for a later time
+            due = f["due"][0] if f and f["due"] else None
             win = _parse_window(r["Preferred_Calling_Window"])
             in_window = bool(win and win[0] <= now.time() < win[1])
-            if respect_window and not in_window:
+            if respect_window and not in_window and not (due and due.get("outside_window")):
                 continue
             freq = r["Purchase_Frequency_Days"] or 30
             lateness = (r["days_since_any"] or 0) / freq
-            weight = (r["Typical_Order_Value_INR"] or median) / median
+            weight = value_weight(r["Typical_Order_Value_INR"], order_median,
+                                  r["Estimated_Monthly_Sales_INR"], sales_median)
             out.append({**r, "in_window": in_window, "lateness": round(lateness, 2),
-                        "urgency": round(lateness * weight, 3)})
-        return sorted(out, key=lambda x: x["urgency"], reverse=True)
+                        "value_weight": round(weight, 2), "urgency": round(lateness * weight, 3),
+                        "callback_due": {k: due.get(k) for k in ("id", "reason", "due_at", "attempts",
+                                                                 "preferred_time", "outside_window")}
+                        if due else None})
+        return sorted(out, key=lambda x: (x["callback_due"] is None,
+                                          (x["callback_due"] or {}).get("due_at") or "", -x["urgency"]))
 
     # What & how much --------------------------------------------------------
     def recommendations(self, rid: str, top_n: int = 3) -> list[dict]:
@@ -378,6 +680,35 @@ class DecisionEngine:
         return None
 
     # Brief -----------------------------------------------------------------
+    RESUME_OUTCOMES = {"TECHNICAL_FAILURE_CALLBACK", "ABANDONED_WITH_CART", "NO_RESPONSE_CALLBACK",
+                       "MAX_CALL_LENGTH_CALLBACK"}
+
+    def last_call(self, rid: str, within_days: int = 3) -> dict | None:
+        """The retailer's latest call if it ended before finishing (connection/model failure, or hung up with an
+        unconfirmed cart) in the last few days, so the next call can pick up where it stopped. Gated: told to the
+        agent only after identity is verified."""
+        path = self.s.out_dir / "call_log.jsonl"
+        if not path.exists():
+            return None
+        last = None
+        for line in path.read_text(encoding="utf-8").splitlines():
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue
+            if rec.get("retailer_id") == rid:
+                last = rec
+        if not last or (last.get("outcome") not in self.RESUME_OUTCOMES and not last.get("open_cart")):
+            return None
+        try:
+            ended = datetime.fromisoformat(str(last.get("ended_at")))
+        except ValueError:
+            return None
+        if (datetime.now() - ended).days >= within_days:
+            return None
+        return {"call_id": last["call_id"], "ended_at": last["ended_at"], "outcome": last["outcome"],
+                "open_cart": [{k: l.get(k) for k in ("sku_id", "product", "qty")} for l in last.get("open_cart") or []]}
+
     def build_brief(self, rid: str) -> dict:
         """Pre-call brief. 'public' is safe to say before identity is verified; 'gated' is released to
         the agent only by verify_retailer_identity(True) (CS15)."""
@@ -400,13 +731,32 @@ class DecisionEngine:
                 "typical_order_value_inr": r.get("Typical_Order_Value_INR"),
                 "purchase_frequency_days": r.get("Purchase_Frequency_Days"),
                 "recommendations": self.recommendations(rid),
+                "previous_call": self.last_call(rid),
             },
             "escalation_rules": ESCALATION_RULES,
         }
 
 
+# Said (text) or shown when the model or the connection fails beyond retries (CallSession.technical_failure).
+SAFE_LINES = {
+    "English": "Sorry, we have a technical problem on our side. We will call you back shortly. Thank you.",
+    "Hindi": "Maaf kijiye, hamari taraf technical problem aa gayi hai. Hum aapko thodi der mein dobara call karenge. "
+             "Dhanyavaad.",
+    "Telugu": "Kshaminchandi andi, maa vaipu technical samasya vachindi. Konchem sepatlo malli call chestamu. "
+              "Dhanyavaadalu.",
+    "Tamil": "Mannikkavum, engal pakkam technical prachanai. Konjam neram kazhithu thirumbi azhaikkirom. Nandri.",
+    "Kannada": "Kshamisi, nammalli technical samasye aagide. Swalpa hottinalli matte call maadteevi. Dhanyavaadagalu.",
+    "Marathi": "Maaf kara, aamchya baajune technical adchan aali aahe. Aamhi thodya velaat parat call karu. Dhanyavaad.",
+    "Gujarati": "Maaf karjo, amari baju technical takleef aavi chhe. Ame thodi vaar ma pacho call karishu. Aabhar.",
+    "Bengali": "Dukkhito, amader dike ekta technical somossa hoyeche. Amra kichukkhoner moddhe abar phone korbo. "
+               "Dhonnobad.",
+    "Malayalam": "Kshamikkanam, njangalude bhagathu technical prashnam undu. Kurachu kazhinju thirichu vilikkam. "
+                 "Nanni.",
+}
+
 ESCALATION_RULES = [
-    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT; acknowledge; no pushing (CS06)",
+    "Complaint about a previous order (wrong qty, damage, late) -> log COMPLAINT for a person to verify; acknowledge; "
+    "no callback promised; no pushing (CS06)",
     "Discount / scheme beyond billing price -> do not promise; log DISCOUNT_REQUEST for the sales rep (CS08)",
     "Retailer asks for a person -> log HUMAN_ESCALATION and offer a callback; never obstruct (CS10)",
     "Same item/quantity still unclear after asking twice -> log UNCLEAR_INPUT each time; the 2nd escalates (CS18)",
@@ -426,6 +776,7 @@ class CallSession:
     verified: bool | None = None
     cart: dict[str, int] = field(default_factory=dict)
     cart_version: int = 0
+    cart_changed_at: int = 0  # len(agent_texts) at the latest cart change: a spoken read-back must come after it
     summary_version: int = -1
     unclear_count: int = 0
     cross_sell_offered: bool = False
@@ -446,11 +797,17 @@ class CallSession:
     language_switches: list = field(default_factory=list)
     claim_corrections: list = field(default_factory=list)  # times the agent claimed something the tools say is false
     held_back: list = field(default_factory=list)  # extra replies after her question, never played to the retailer
+    reply_timing: list = field(default_factory=list)  # voice: how long each reply was held before playing (ms)
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
+    qty_block_counts: dict = field(default_factory=dict)  # (sku, qty) -> times update_cart was refused for it
+    technical_failure_reason: str | None = None  # set when Gemini / the connection failed and a callback was booked
+    runtime_end_kind: str | None = None  # NO_RESPONSE / MAX_CALL_LENGTH: the runtime ended the call itself
+    line_events: list = field(default_factory=list)  # voice: silence nudges, wrap-up note, hard stop (with call time)
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
+    callbacks_booked: list = field(default_factory=list)  # every callback of this call (retailer-chosen or system)
     _logged: bool = False
     events: list[dict] = field(default_factory=list)
     allow_dnc: bool = False  # tests only
@@ -584,8 +941,32 @@ class CallSession:
         return out
 
     # ── Tool 1 ──────────────────────────────────────────────────────────────
+    def identity_confirmed(self) -> bool:
+        """The retailer's own words say yes / it's me / the shop name. Seen live (CALL-7D3C044D): 'Pesuren' ('I'll
+        talk') was taken as identity confirmation; 'Hello?', 'ji' or 'okay' are not confirmation either."""
+        words = " ".join(t for _, t in self.user_texts if t.strip()).lower()
+        if not words:
+            return False
+        toks = set(_qty_tokens(words))
+        if toks & _ID_YES:
+            return True
+        if toks & _NO:  # "owner nahi hai", "illa": no yes, so the shop name or "owner" alone does not count
+            return False
+        if any(p in words for p in _ID_PHRASES):
+            return True
+        name = self.brief["public"]["retailer_name"].lower()
+        own = {w for w in _qty_tokens(name) if len(w) >= 3 and w not in _GENERIC_SHOP_WORDS}
+        return bool(own & toks)
+
     def verify_retailer_identity(self, is_verified: bool) -> dict:
-        """CS15 privacy gate."""
+        """CS15 privacy gate. A 'yes' only counts when the retailer's own words confirm it (identity_confirmed)."""
+        if is_verified and not self.identity_confirmed():
+            shop = self.brief["public"]["retailer_name"]
+            return {"ok": False, "error": "identity_not_confirmed",
+                    "retailer_said": self._retailer_words_since(0)[:200],
+                    "message": f"The person has not confirmed this is {shop}. Ask only that, naturally, in their "
+                               f"language (meaning: 'Is this {shop}?'), then stop and wait for a yes or the shop "
+                               "name. Do not mention orders, products or the two minutes yet."}
         if not is_verified:
             self.verified = False
             self._finish("WRONG_PERSON")
@@ -594,7 +975,8 @@ class CallSession:
                                    "purchase history, orders or business details."}
         self.verified = True
         g = self.brief["gated"]
-        return {"ok": True, "verified": True, "recommendations": g["recommendations"],
+        prev = {"previous_call": g["previous_call"]} if g.get("previous_call") else {}
+        return {"ok": True, "verified": True, "recommendations": g["recommendations"], **prev,
                 "typical_order_value_inr": g["typical_order_value_inr"],
                 "instruction": "Ask permission for 2 minutes, then discuss replenishment using these lines. "
                                "Quote last quantities from the data, never invent them."}
@@ -695,6 +1077,7 @@ class CallSession:
             if sku_id in self.cart:
                 del self.cart[sku_id]
                 self.cart_version += 1
+                self.cart_changed_at = len(self.agent_texts)
                 self._mark_amending()
             return {"ok": True, "cart": self._cart_lines(), **self._amend_note()}
         if action not in {"add", "update"}:
@@ -753,6 +1136,7 @@ class CallSession:
         self.cart[sku_id] = n
         self.unclear_qty_streak = 0
         self.cart_version += 1
+        self.cart_changed_at = len(self.agent_texts)
         self._mark_amending()
         res = {"ok": True, "line": self._line(sku_id, n), "cart": self._cart_lines(), **self._amend_note()}
         # Cross-sell is revealed only once the core order has started, and only once.
@@ -790,6 +1174,18 @@ class CallSession:
                                "say yes, call confirm_and_submit_order: only that saves the change. Never say the "
                                "order is updated before it returns ok. Until then the original order stands."}
 
+    def _spoken_readback_turn(self) -> int | None:
+        """Turn of Priya's latest line, spoken after the latest cart change, that says the cart total and asks
+        (a question). None if she has not read the current cart back aloud."""
+        total = self._cart_lines()["total_value_inr"]
+        if not self.cart or total <= 0:
+            return None
+        for turn, text in reversed(self.agent_texts[self.cart_changed_at:]):
+            said = {float(x.replace(",", "")) for x in re.findall(r"\d[\d,]*(?:\.\d+)?", text)} | spoken_numbers(text)
+            if round(total, 2) in {round(v, 2) for v in said} and "?" in text:
+                return turn
+        return None
+
     def awaiting_confirmation(self) -> bool:
         """The latest cart (new order or a change to a placed one) has been read back and only needs a yes."""
         return bool(self.cart) and self.summary_version == self.cart_version and (self.amending or not self.order_id)
@@ -823,6 +1219,11 @@ class CallSession:
             return {"ok": False, "error": "empty_cart",
                     "message": "Nothing to confirm." + (" If they want nothing at all, that is cancel_order."
                                                         if self.order_id else "")}
+        if self.summary_version != self.cart_version and (turn := self._spoken_readback_turn()) is not None:
+            # Seen live (CALL-77235983): she read the order back from update_cart's reply, the retailer said yes,
+            # confirm was refused, she called get_cart_summary and read the whole order back a second time. A
+            # read-back she actually spoke after the latest change, with the cart total in it, counts.
+            self.summary_version, self.readback_turn = self.cart_version, turn
         if self.summary_version != self.cart_version:
             return {"ok": False, "error": "readback_required",
                     "message": "The cart changed after the last read-back (or was never read back). Call "
@@ -847,6 +1248,7 @@ class CallSession:
             if q > st:
                 return {"ok": False, "error": "stock_changed", "sku_id": sku, "available_stock": st,
                         "message": "Stock changed since this line was added. Tell the retailer and revise."}
+        self._cancel_closed_by_confirm()
         if self.order_id:  # amendment of the order placed earlier in this call
             return self._save_amendment()
         r = self.store.retailer(self.retailer_id)
@@ -868,7 +1270,18 @@ class CallSession:
         self.placed_order = order
         self.outcome = "ORDER_PLACED"  # call stays open: the retailer can still cancel before hanging up
         return {"ok": True, "order_id": self.order_id, "total_value_inr": c["total_value_inr"],
-                "file": str(path), "instruction": "Thank the retailer and close."}
+                "file": str(path), "instruction": "Say in one short line that the order is placed, then ask if they "
+                                                  "need anything else. No goodbye yet: end_call only after they "
+                                                  "answer."}
+
+    def _cancel_closed_by_confirm(self) -> None:
+        """The retailer confirmed after asking to cancel: they chose the order, so the cancel request is closed and
+        the order can never be cancelled at hang-up. Seen live (CALL-B93D3BA3): cancel opened, quantity fixed,
+        order confirmed, and close() then cancelled the confirmed Rs 3,700 order."""
+        if self.pending_cancel:
+            self.store.append_jsonl("cancellations", {**self._cancel_base("WITHDRAWN", "", ""),
+                                                      "stage": "WITHDRAWN_BY_CONFIRM"})
+            self.pending_cancel = None
 
     def _save_amendment(self) -> dict:
         """Re-confirmation of a changed placed order: same order_id, stock moved by the difference only."""
@@ -951,6 +1364,13 @@ class CallSession:
         so an order the retailer asked to cancel never silently goes to the distributor."""
         if (e := self._need_verified()):
             return e
+        if not self.order_id and not self.cart and not self.pending_cancel:
+            # Seen live (CALL-DCCF8D4E): "stop it" was taken as a cancel with no order in the call, and Priya then
+            # said "the order is cancelled". Nothing exists to cancel, so nothing is recorded.
+            return {"ok": True, "status": "nothing_to_cancel", "order_status": self._order_status(),
+                    "instruction": "There is no order or cart in this call, so nothing was cancelled: never say "
+                                   "anything was cancelled. Ask briefly what they mean: end the call, or a problem "
+                                   "with an earlier order (then log COMPLAINT)."}
         if retailer_changed_mind:
             if not self.pending_cancel:
                 return {"ok": True, "status": "nothing_pending", "order_status": self._order_status()}
@@ -973,11 +1393,37 @@ class CallSession:
         if self.user_turns <= self.pending_cancel["user_turn"]:
             return {"ok": True, "status": "waiting_for_retailer_answer", "order_status": self._order_status(),
                     "instruction": "Still not cancelled. Ask why and wait for the retailer to answer, then call again."}
+        if (paused := self._cancel_paused_for_offer()):
+            return paused
         if improvement_suggestion.strip() and self.user_turns <= self.pending_cancel["user_turn"] + 1:
             # The retailer has spoken only once since asking to cancel (their reason), so they cannot have answered
             # "what could we do better" yet: a suggestion here was invented (seen live). Ask for it instead.
             improvement_suggestion = ""
         return self._complete_cancel(cat, details, improvement_suggestion)
+
+    def _cancel_paused_for_offer(self) -> dict | None:
+        """The retailer asked to cancel, Priya offered a sales rep / call back, and their yes was for THAT offer:
+        nothing is cancelled. The cancel stays open (the order or cart is kept and flagged at hang-up) and only
+        completes if the retailer then says they still want to cancel."""
+        pc = self.pending_cancel
+        if pc.get("offer_turn") is not None:
+            if self.user_turns > pc["offer_turn"] and wants_to_cancel(self._retailer_words_since(pc["offer_turn"])):
+                pc["offer_turn"] = None
+                return None
+        else:
+            acc = self.rep_offer_accepted(after_turn=pc["user_turn"])
+            if not acc or acc["turn"] <= pc["user_turn"]:
+                return None
+            pc["offer_turn"], pc["offer_kind"] = acc["turn"], acc["kind"]
+            self._note_rep_accepted(acc)
+        who = "a sales representative" if pc.get("offer_kind", "PERSON") == "PERSON" else "a call back"
+        return {"ok": True, "status": "cancel_paused_offer_accepted", "order_status": self._order_status(),
+                "instruction": f"The retailer said yes to {who} contacting them. That yes was NOT for cancelling: "
+                               "nothing is cancelled and the order stays exactly as it is. Tell them in one short line "
+                               "that the sales team will contact them, ask which time suits them and call "
+                               "schedule_callback with the time they say (never promise a time you were not given). "
+                               "Then ask if they need anything else. Only if they say again that they want to "
+                               "cancel, call cancel_order again."}
 
     def _order_status(self) -> str:
         if self.order_id:
@@ -1019,11 +1465,13 @@ class CallSession:
             self.amending = False
             self.cart.clear()
             self.cart_version += 1
+            self.cart_changed_at = len(self.agent_texts)
         elif self.cart:
             rec.update({"stage": "BEFORE_CONFIRMATION", "value_lost_inr": self._cart_lines()["total_value_inr"],
                         "lines": [{"sku_id": s, "qty": q} for s, q in self.cart.items()]})
             self.cart.clear()
             self.cart_version += 1
+            self.cart_changed_at = len(self.agent_texts)
             self.outcome = "CANCELLED_BEFORE_CONFIRM"
         else:
             rec["stage"] = "NO_ORDER_IN_CALL"
@@ -1035,7 +1483,7 @@ class CallSession:
                                      "if they want a different order instead, take it fresh and confirm it as usual.",
                "BEFORE_CONFIRMATION": "Nothing was ordered; the cart is cleared.",
                "NO_ORDER_IN_CALL": "There was no order in this call. If they mean an earlier order, treat it as a "
-                                   "complaint (log COMPLAINT) and say the sales team will follow up."}[rec["stage"]]
+                                   "complaint (log COMPLAINT) and say it is noted for the team to check."}[rec["stage"]]
         if improvement.strip() or auto:
             instr = ("Now confirm in one line that it is cancelled and thank them for the feedback. If they want a "
                      "different order instead, take it now. If you promise a callback, call schedule_callback. Never "
@@ -1049,14 +1497,30 @@ class CallSession:
 
     # ── Tool 6 ──────────────────────────────────────────────────────────────
     def schedule_callback(self, preferred_time: str, reason: str = "") -> dict:
-        """CS02 / CS09 / CS13 follow-up. Never creates an order."""
+        """CS02 / CS09 / CS13 follow-up. Never creates an order. Goes to the sales team when the retailer wants a
+        person (or the reason says so), otherwise to Priya's redial queue; due at the time they named."""
+        lane = "HUMAN" if self._wants_person() or _HUMAN_WORDS.search(str(reason or "")) else "AI_REDIAL"
+        trigger = "SALES_REP_REQUESTED" if lane == "HUMAN" else "RETAILER_ASKED"
+        for c in self.callbacks_booked:  # a new time from the retailer replaces the one booked earlier in this call
+            if c.get("lane") == lane:
+                self.engine.follow_ups.set_status(c["callback_id"], "CANCELLED", "Priya", "replaced by a new time",
+                                                  self.call_id)
         rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "preferred_time": preferred_time, "reason": reason,
-               "language": self.language, "created_at": datetime.now().isoformat(timespec="seconds")}
+               "trigger": trigger, "language": self.language, "booked_by": "agent",
+               "open_cart": self._open_cart(), "order_id": self.order_id,
+               "created_at": datetime.now().isoformat(timespec="seconds"),
+               **self.engine.follow_ups.plan(self.retailer_id, lane, trigger, preferred_time)}
         self.store.append_jsonl("callbacks", rec)
+        self.callbacks_booked.append(rec)
+        if lane == "HUMAN":
+            self.engine.follow_ups.notify({**rec, "id": rec["callback_id"]},
+                                          f"Call back {self.retailer_id} ({preferred_time}): {reason}")
         if not self.outcome:
             self.outcome = "CALLBACK_SCHEDULED"
-        return {"ok": True, **rec, "instruction": "Confirm the time back to the retailer. Do not push an order."}
+        return {"ok": True, **{k: rec[k] for k in ("callback_id", "call_id", "retailer_id", "preferred_time",
+                                                    "reason", "language", "created_at")},
+                "instruction": "Confirm the time back to the retailer. Do not push an order."}
 
     # ── Tool 7 ──────────────────────────────────────────────────────────────
     def set_do_not_call(self, reason: str = "") -> dict:
@@ -1078,9 +1542,14 @@ class CallSession:
             return {"ok": False, "error": "bad_type", "allowed": sorted(allowed)}
         rec = {"id": "ESC-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "type": t, "details": details,
+               # the retailer's own recent words, so the person checking it need not open the transcript
+               "retailer_words": self._retailer_words_since(max(0, self.user_turns - 3)),
                "at": datetime.now().isoformat(timespec="seconds")}
+        if t == "COMPLAINT":
+            rec["needs_human_verification"] = True  # a person checks it; no callback is booked (guru, 2026-12-09)
         instr = {
-            "COMPLAINT": "Acknowledge and apologise; say the team will follow up. Ask if they still want to order today; do not push.",
+            "COMPLAINT": "Acknowledge and apologise. Say you have noted it for the team to check. Do NOT promise a "
+                         "call back, a visit or a time. Ask if they still want to order today; do not push.",
             "HUMAN_ESCALATION": "Agree, offer a callback time from a sales representative (schedule_callback). Do not obstruct.",
             "DISCOUNT_REQUEST": "Say you cannot offer extra discount; the sales representative will be informed. Prices stay at billing price.",
             "MARKET_INSIGHT": "Thank them for the information. Do not force an order.",
@@ -1096,6 +1565,11 @@ class CallSession:
                 instr["UNCLEAR_INPUT"] = "Ask once more, offering the likely options explicitly."
         log = "insights" if t == "MARKET_INSIGHT" else "escalations"
         self.store.append_jsonl(log, rec)
+        if t in ("COMPLAINT", "DISCOUNT_REQUEST"):  # the sales team checks it; no call is promised to the retailer
+            fu = self.engine.follow_ups
+            fu.notify({"id": rec["id"], "owner": fu.owner_for(self.retailer_id, "HUMAN"), "retailer_id": self.retailer_id,
+                       "due_at": (datetime.now() + timedelta(hours=CHECK_DUE_H)).isoformat(timespec="minutes")},
+                      f"{t.replace('_', ' ').lower()} from {self.retailer_id}: {details or rec['retailer_words']}")
         return {"ok": True, **rec, "unclear_count": self.unclear_count, "instruction": instr[t]}
 
     # ── end of call ─────────────────────────────────────────────────────────
@@ -1142,6 +1616,22 @@ class CallSession:
         if prev and not ambiguous_quantity(prev) and not vague_quantity(prev) and not garbled_speech(prev) \
                 and wanted & spoken_numbers(prev):
             return None  # number given in the previous turn (e.g. before a pack-size question)
+        key = (product.get("SKU_ID") or product.get("Product_Name"), n_units)
+        self.qty_block_counts[key] = tries = self.qty_block_counts.get(key, 0) + 1
+        if tries >= 3:  # CALL-24701808: the same refusal 13 times and the same question over and over
+            if not any(e["type"] == "UNCLEAR_INPUT" for e in self.auto_escalations):
+                self._auto_escalate("UNCLEAR_INPUT", f"{tries} refusals for {n_units} x {product.get('Product_Name')}: "
+                                                     f"the number was never clear (retailer said \"{cur.strip()[:80]}\")")
+            return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120], "asked_times": tries,
+                    "message": f"NOT ADDED, and you have asked {tries} times. Stop asking about this item. Apologise "
+                               "once, say the sales team will confirm this item with them, and carry on with the rest of "
+                               "the order. Do not say it is added."}
+        if tries == 2:
+            return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120], "asked_times": tries,
+                    "message": f"NOT ADDED, and you have already asked about this number once. Do NOT repeat that "
+                               f"question. Ask ONE short new question that gives the number in digits and in words "
+                               f"together (meaning: '{n_units}, that is {n_units} {unit_word}s, right?') and wait. "
+                               "Do not say it is added."}
         return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120],
                 "message": f"NOT ADDED: the number {n_units} is not in what the retailer said. Do not say it is added. "
                            f"Do not ask an open 'how many?' again. Say back the number you think they meant and ask "
@@ -1176,13 +1666,166 @@ class CallSession:
         """Retailer words asking for a person / sales rep in this call ('' if none)."""
         return " | ".join(t for _, t in self.user_texts if t and asks_for_human(t))
 
+    def technical_failure(self, reason: str) -> str:
+        """Gemini or the voice connection failed beyond retries. Books a callback (with any unconfirmed cart, so the
+        next call can pick it up), ends the call and returns the apology line to say/show in the call's language.
+        A placed order stays placed. Called by the runtime, never by the model."""
+        if self.technical_failure_reason is None:
+            self.technical_failure_reason = reason
+            self._system_callback("TECHNICAL_FAILURE", reason)
+            if self.outcome != "ORDER_PLACED":
+                self.outcome = "TECHNICAL_FAILURE_CALLBACK"
+            self.end_reason = "technical failure: " + reason[:120]
+            self.ended = True
+        lang = self.language or self.brief["public"]["language"]
+        return SAFE_LINES.get(lang, SAFE_LINES["English"])
+
+    def runtime_end(self, kind: str, detail: str = "") -> None:
+        """The runtime ends the call by itself (never the model): NO_RESPONSE (the line stayed silent after "can you
+        hear me?") or MAX_CALL_LENGTH (hard stop). Always books an as-soon-as-possible callback, even when an order
+        was placed (guru, 2026-12-10), with any unconfirmed cart saved as open_cart so the next call can pick it up.
+        A placed order stays placed; an unconfirmed change to it is escalated by close() and the original stands."""
+        if self.ended:
+            return
+        reasons = self._follow_up_reasons()
+        human = [trig for trig, _ in reasons if trig in HUMAN_TRIGGERS]
+        why = [detail] if detail else []
+        why += [text for _, text in reasons]
+        if self.order_id and not self.amending:
+            why.append(f"order {self.order_id} was placed in this call")
+        if human:  # a person must follow up anyway: one sales-team callback that also says the call was cut
+            self._system_callback(human[0], kind + ": " + "; ".join(why))
+        else:
+            self._system_callback(kind, "; ".join(why))
+        if not self.outcome:
+            self.outcome = kind + "_CALLBACK"
+        self.runtime_end_kind = kind
+        self.end_reason = kind.lower().replace("_", " ") + (": " + detail[:120] if detail else "")
+        self.ended = True
+
+    SYSTEM_CALLBACK_TIME = "as soon as possible (system retry, within their calling window)"
+
+    def _open_cart(self) -> list:
+        return self._cart_lines()["lines"] if self.cart and not self.order_id else []
+
+    def rep_offer_accepted(self, after_turn: int = -1) -> dict | None:
+        """Priya offered a sales rep (PERSON) or a call back (CALLBACK) in a question and the retailer's very next
+        words were a clear yes to it (CALL-1DC20C41: their 'haan, theek hai' was taken as a yes to cancelling).
+        Latest such offer with agent turn >= after_turn. None if there is none."""
+        found = None
+        for n, line in self.agent_texts:
+            kind = offer_kind(line)
+            if not kind or n < after_turn:
+                continue
+            nxt = next((t for k, t in self.user_texts if k > n and t.strip()), None)
+            k_turn = next((k for k, t in self.user_texts if k > n and t.strip()), None)
+            if nxt and clear_yes(nxt) and not wants_to_cancel(nxt):
+                found = {"kind": kind, "offer": line, "reply": nxt, "turn": k_turn, "agent_turn": n}
+        return found
+
+    def _note_rep_accepted(self, acc: dict) -> None:
+        """Once per call: the retailer said yes to a person (or a call back). Log it for the sales team now."""
+        if acc["kind"] == "PERSON" and not self._logged_ok("HUMAN_ESCALATION") and not any(
+                e["type"] == "HUMAN_ESCALATION" for e in self.auto_escalations):
+            self._auto_escalate("HUMAN_ESCALATION", f"Retailer said yes to a sales representative contacting them "
+                                                    f"(\"{acc['reply'][:120]}\") after: {acc['offer'][:160]}")
+
+    def _wants_person(self) -> bool:
+        """The retailer asked for a person, or the call reached a point where the rules offer a sales rep callback
+        (HUMAN_ESCALATION, LANGUAGE_MISMATCH, second unclear answer). Complaints are not here: a person verifies
+        them and no callback is booked (guru, 2026-12-09)."""
+        acc = self.rep_offer_accepted()
+        return bool(self.human_requested() or self._logged_ok("HUMAN_ESCALATION")
+                    or self._logged_ok("LANGUAGE_MISMATCH") or self.unclear_count >= 2
+                    or (acc and acc["kind"] == "PERSON"))
+
+    def _follow_up_reasons(self) -> list[tuple[str, str]]:
+        """What is still open at the end of the call and needs a callback: (trigger, reason)."""
+        out = []
+        if self.pending_cancel and self.order_id:
+            out.append(("CANCEL_NOT_COMPLETED", f"retailer asked to cancel confirmed order {self.order_id} but the "
+                                                "cancel was not completed, so the order stands: check with them "
+                                                "before dispatch"))
+        if self.cart and not self.order_id:
+            out.append(("ORDER_NOT_CONFIRMED", "order not confirmed" + (" (they had asked to cancel it)"
+                                                                        if self.pending_cancel else "")
+                        + ": open cart attached"))
+        if self.amending:
+            out.append(("ORDER_CHANGE_NOT_CONFIRMED", f"change to order {self.order_id} not confirmed; the original "
+                                                      "order stands"))
+        if self._wants_person():
+            acc = self.rep_offer_accepted()
+            out.append(("SALES_REP_REQUESTED", "a sales representative should call the retailer"
+                        + (f" (retailer said yes to the offer: \"{acc['reply'][:100]}\")" if acc else "")))
+        elif (acc := self.rep_offer_accepted()) and acc["kind"] == "CALLBACK" and not self.callbacks_booked:
+            out.append(("CALLBACK_ACCEPTED", f"retailer said yes to a call back (\"{acc['reply'][:100]}\")"))
+        return out
+
+    def _system_callback(self, trigger: str, detail: str = "", lane: str | None = None,
+                         force: bool = False) -> dict | None:
+        """A callback the system books by itself (never the model), as soon as possible. Lane HUMAN (sales team
+        of the distributor) for the HUMAN_TRIGGERS, else AI_REDIAL (Priya). At most one per lane per call, and
+        none once a sales-team callback exists (the person handles everything): a callback already booked in
+        this call stands, so the retailer's chosen time wins. Never after do-not-call or a wrong number (force:
+        failed redials still reach a person). Carries any unconfirmed cart and the placed order id."""
+        lane = lane or ("HUMAN" if trigger in HUMAN_TRIGGERS else "AI_REDIAL")
+        if not force and (self.outcome in ("DO_NOT_CALL", "WRONG_PERSON") or self.verified is False):
+            return None
+        if self.outcome == "DO_NOT_CALL":
+            return None
+        if any(c.get("lane", "AI_REDIAL") in ("HUMAN", lane) for c in self.callbacks_booked):
+            return None
+        reason = trigger + (": " + detail[:300] if detail else "")
+        fu = self.engine.follow_ups
+        earlier = [i for i in fu.open_items(self.retailer_id, lane) if i["kind"] == "CALLBACK"
+                   and i["call_id"] != self.call_id]
+        if earlier and (lane == "HUMAN" or self.verified is not True):
+            # Already open from an earlier call: a failed redial counts as an attempt on it (on_call_closed), and
+            # the sales team gets this call's reason as a note on their open item instead of a second task.
+            if lane == "HUMAN":
+                fu.set_status(earlier[0]["id"], earlier[0]["status"], "system", f"again in {self.call_id}: {reason}",
+                              self.call_id)
+            return None
+        rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+               "retailer_id": self.retailer_id, "preferred_time": self.SYSTEM_CALLBACK_TIME, "priority": "ASAP",
+               "trigger": trigger, "reason": reason,
+               "language": self.language, "auto_logged": True, "booked_by": "system",
+               "open_cart": self._open_cart(), "order_id": self.order_id,
+               "created_at": datetime.now().isoformat(timespec="seconds"),
+               **self.engine.follow_ups.plan(self.retailer_id, lane, trigger, self.SYSTEM_CALLBACK_TIME)}
+        self.store.append_jsonl("callbacks", rec)
+        self.callbacks_booked.append(rec)
+        if lane == "HUMAN":
+            self.engine.follow_ups.notify({**rec, "id": rec["callback_id"]}, rec["reason"])
+        return rec
+
+    def _keep_order_with_open_cancel(self) -> None:
+        """Hang-up with a cancel request still open. A confirmed order is never cancelled by the system (guru,
+        2026-12-10): it stands, its file is flagged for a person to check with the retailer before dispatch, and
+        the call books a callback. An unconfirmed cart stays as the open cart (nothing goes to the distributor)."""
+        rec = {**self._cancel_base("NOT_COMPLETED", "", ""), "needs_human_follow_up": True}
+        if self.order_id and self.placed_order:
+            rec.update({"stage": "NOT_COMPLETED_ORDER_KEPT", "order_id": self.order_id})
+            self.placed_order = {**self.placed_order, "cancel_request_open": {
+                "cancel_id": rec["id"], "retailer_words": rec["retailer_words_after_request"], "at": rec["at"],
+                "note": "Retailer asked to cancel; the cancel was not completed. Check with them before dispatch."}}
+            self.store.write_json("orders", self.order_id, self.placed_order)
+            self._auto_escalate("CANCEL_NOT_COMPLETED",
+                                f"Order {self.order_id} stands as confirmed; the retailer asked to cancel it but the "
+                                f"cancel was not completed: {rec['retailer_words_after_request'][:200]}")
+        else:
+            rec["stage"] = "NOT_COMPLETED_CART_KEPT"
+        self.store.append_jsonl("cancellations", rec)
+        self.pending_cancel = None
+
     def close(self, outcome: str | None = None) -> dict:
         """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
         if self._logged:
             return {"call_id": self.call_id, "outcome": self.outcome, "already_logged": True}
         self._logged = True
+        follow_up = self._follow_up_reasons() if self.verified else []  # read before anything below changes it
         if self.pending_cancel and self.verified:  # retailer asked to cancel; the agent never completed it
-            self._complete_cancel("NOT_CAPTURED", "", "", auto=True)
+            self._keep_order_with_open_cancel()
         if self.completed_cancel and not self.completed_cancel["has_improvement"]:
             words = self._retailer_words_since(self.completed_cancel["turn"])
             if words:  # what the retailer said after the cancel, i.e. their answer to "what could we do better"
@@ -1193,6 +1836,8 @@ class CallSession:
                                                           "at": datetime.now().isoformat(timespec="seconds")})
         if (asked := self.human_requested()) and not self._logged_ok("HUMAN_ESCALATION"):
             self._auto_escalate("HUMAN_ESCALATION", f"Retailer asked for a person; the agent did not log it: {asked[:200]}")
+        elif (acc := self.rep_offer_accepted()) and acc["kind"] == "PERSON":
+            self._note_rep_accepted(acc)
         if self.amending:  # the retailer changed a placed order but never confirmed the change
             self._auto_escalate("ORDER_CHANGE_NOT_CONFIRMED",
                                 f"Order {self.order_id} kept as originally confirmed; the retailer asked for changes "
@@ -1200,6 +1845,10 @@ class CallSession:
         if self.unclear_qty_blocks and not self._logged_ok("UNCLEAR_INPUT"):
             self._auto_escalate("UNCLEAR_INPUT", f"{self.unclear_qty_blocks} unclear quantity answer(s) blocked; the "
                                                  "agent did not log UNCLEAR_INPUT")
+        if follow_up:  # unconfirmed order, open cancel, unsaved change or a sales rep wanted: book the callback
+            human = [trig for trig, _ in follow_up if trig in HUMAN_TRIGGERS]
+            self._system_callback((human or [follow_up[0][0]])[0], "; ".join(text for _, text in follow_up))
+        self.engine.follow_ups.on_call_closed(self)  # earlier redials to this retailer: done, retried or handed over
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True
@@ -1211,7 +1860,13 @@ class CallSession:
                "tool_calls": len(self.events), "unclear_count": self.unclear_count, "retailer_turns": self.user_turns,
                "opening_language": self.brief["public"]["language"], "language_switches": self.language_switches,
                "claim_corrections": self.claim_corrections, "auto_escalations": self.auto_escalations,
-               "held_back_replies": self.held_back}
+               "held_back_replies": self.held_back, "reply_timing": self.reply_timing,
+               "technical_failure": self.technical_failure_reason,
+               "runtime_end": self.runtime_end_kind, "line_events": self.line_events,
+               "callbacks": [{k: c.get(k) for k in ("callback_id", "preferred_time", "reason", "booked_by", "lane",
+                                                    "owner", "due_at")} for c in self.callbacks_booked],
+               # what was still open, so the next call to this retailer can pick it up (DecisionEngine.last_call)
+               "open_cart": self._cart_lines()["lines"] if self.cart and not self.order_id else []}
         self.store.append_jsonl("call_log", rec)
         turns = sorted([{"turn": n, "speaker": "retailer", "text": t} for n, t in self.user_texts if t.strip()] +
                        [{"turn": n, "speaker": "agent", "text": t} for n, t in self.agent_texts],
@@ -1263,12 +1918,24 @@ _QTY_UNITS = {"piece", "pieces", "pc", "pcs", "peice", "packet", "packets", "pac
               "kg", "litre", "liter", "litres", "unit", "units", "sachet", "sachets", "jar", "jars", "tube", "tubes",
               "nag", "pisulu", "peeculu", "piecelu", "packetlu", "पीस", "पैकेट", "डिब्बा", "పీసులు", "పీస్", "ప్యాకెట్లు", "ప్యాకెట్"}
 _QTY_LEAD = {"sirf", "bas", "only", "just", "kewal"}
+# "do" is 2, but also the verb "give" (kar do, de do, bhej do). It counts as 2 only before a pack word, a pack size
+# ("do 1-litre pack", "do 500 ml") or a take word ("do le lunga", "do chahiye") (CALL-24701808: 13 blocks).
+_TAKE_WORDS = {"le", "lunga", "lungi", "lena", "lenge", "lelo", "bhej", "bhejo", "bhejna", "chahiye", "chahie", "chaiye",
+               "chahiyen", "लूंगा", "लूँगा", "लूंगी", "चाहिए", "ले"}
+_MEASURES_ALWAYS = {"ml", "g", "gm", "gms", "gram", "grams", "ग्राम", "मिली"}      # a pack size, never a quantity
+_MEASURES_UNIT = {"l", "ltr", "litre", "liter", "litres", "liters", "kg", "kilo", "लीटर", "किलो"}  # size only before a pack word
+_PACK_WORDS = {"pack", "packs", "packet", "packets", "pouch", "pouches", "bottle", "bottles", "can", "cans", "jar", "jars",
+               "tin", "tins", "पैक", "पैकेट", "बोतल"}
+# short affirmatives that are only a yes when they are (nearly) the whole answer; never with a cancel word
+_YES_WEAK = {"karo", "करो"}
+_YES_PAIRS = {("kar", "do"), ("kar", "lo"), ("daal", "do"), ("dal", "do"), ("bhej", "do"), ("कर", "दो"), ("कर", "लो"),
+              ("डाल", "दो"), ("भेज", "दो")}
 _OR_WORDS = {"ya", "or", "athva", "athwa", "ki", "leda", "या", "अथवा", "లేదా", "அல்லது", "ಅಥವಾ", "নে"}
 _VAGUE = {"thoda", "thodi", "thode", "zyada", "jyada", "jada", "kam", "kuch", "few", "some", "more", "less",
           "around", "about", "approx", "approximately", "lagbhag", "roughly", "utna", "itna", "jitna", "same",
           "kaafi", "bahut", "konchem", "ekkuva", "takkuva", "thodasa",
           "थोड़ा", "थोड़ी", "ज़्यादा", "ज्यादा", "कम", "कुछ", "लगभग", "జాస్తి", "కొంచెం", "ఎక్కువ", "తక్కువ"}
-_YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "ok", "okay", "yes", "yeah",
+_YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "सही", "ok", "okay", "yes", "yeah",
         "bilkul", "done", "pakka", "avunu", "sare", "sari", "houdu", "aama", "seri", "हाँ", "हां", "ठीक", "जी",
         "అవును", "సరే", "ಹೌದು", "ಸರಿ", "சரி", "ஆமா", "হয়", "aamam", "ஆமாம்", "ஆம்", "హా", "হ্যাঁ", "હા",
         "ହଁ", "ശരി", "അതെ",
@@ -1280,6 +1947,18 @@ _YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sa
         "beku", "kodi", "kalisi", "haaki", "ಬೇಕು", "ಕೊಡಿ", "ಕಳಿಸಿ"}
 _NO = {"nahi", "nahin", "nai", "no", "not", "mat", "nope", "नहीं", "मत", "వద్దు", "లేదు", "ಬೇಡ", "இல்லை", "নাই",
        "vaddu", "vaddandi", "ledu", "kavaledu", "venda", "vendam", "beda", "వద్దండి", "కావాలేదు", "வேண்டாம்"}
+
+
+# Identity answers (verify_retailer_identity). Stricter than _YES: "ji", "ok", "theek", "sare" or "kavali" alone do
+# not confirm WHO is speaking.
+_ID_YES = {"haan", "han", "haa", "ha", "hanji", "haanji", "yes", "yeah", "yep", "yup", "bilkul", "avunu", "avunandi",
+           "avnu", "aama", "aamam", "aam", "houdu", "hoy", "hoi", "हाँ", "हां", "होय", "అవును",
+           "అవునండి", "ಹೌದು", "ஆமா", "ஆமாம்", "ஆம்", "হ্যাঁ", "হয়", "হয়", "હા", "ହଁ", "അതെ", "ശരിയാണ്"}
+_ID_PHRASES = ("main hi", "main hoon", "mai hi", "owner", "malik", "maalik", "मालिक", "मैं ही", "nene",
+               "naan thaan", "naane", "naanu", "yajamani", "నేనే", "ఓనర్", "நான் தான்", "ನಾನೇ", "this is the shop")
+_GENERIC_SHOP_WORDS = {"store", "stores", "shop", "traders", "trader", "general", "kirana", "provisions", "provision",
+                       "mart", "supermarket", "super", "market", "enterprises", "agencies", "and", "the", "sons",
+                       "brothers", "bros", "retail", "centre", "center", "emporium", "bhandar", "dukaan", "new"}
 
 
 def _qty_tokens(text: str) -> list[str]:
@@ -1300,16 +1979,32 @@ def spoken_numbers(text: str) -> set:
     """Numbers the speaker actually said (digits or number words, any of our languages)."""
     toks = _qty_tokens(text)
     out = set()
+    sizes = _pack_size_positions(toks)
     for i, t in enumerate(toks):
         v = _token_number(t)
-        if v is None:
-            continue
+        if v is None or i in sizes:
+            continue  # a pack size ("1-litre pack", "500 ml") is never a quantity
         if t in _AMBIGUOUS_NUM:
             nxt = toks[i + 1] if i + 1 < len(toks) else ""
             prv = toks[i - 1] if i else ""
-            if not (nxt in _QTY_UNITS or prv in _QTY_LEAD or nxt in _OR_WORDS or prv in _OR_WORDS):
+            if not (nxt in _QTY_UNITS or nxt in _TAKE_WORDS or (i + 1) in sizes
+                    or prv in _QTY_LEAD or nxt in _OR_WORDS or prv in _OR_WORDS):
                 continue
         out.add(float(v))
+    return out
+
+
+def _pack_size_positions(toks: list[str]) -> set[int]:
+    """Indexes of the number tokens that are a pack size: '500 ml', '340 g', '1 litre pack(s)'. A bare '10 litre'
+    stays a quantity (the README litre rule: 10 L of a 1 L pack = 10 packs)."""
+    out = set()
+    for i, t in enumerate(toks[:-1]):
+        if not t.isdigit():
+            continue
+        m = toks[i + 1]
+        after = toks[i + 2] if i + 2 < len(toks) else ""
+        if m in _MEASURES_ALWAYS or (m in _MEASURES_UNIT and after in _PACK_WORDS):
+            out.add(i)
     return out
 
 
@@ -1364,7 +2059,10 @@ def says_goodbye(text: str) -> bool:
 
 def clear_yes(text: str) -> bool:
     toks = _qty_tokens(text)
-    return any(t in _YES for t in toks) and not any(t in _NO for t in toks) and not vague_quantity(text)
+    strong = any(t in _YES for t in toks)
+    weak = len(toks) <= 4 and not wants_to_cancel(text) and (
+        any(t in _YES_WEAK for t in toks) or any(pair in _YES_PAIRS for pair in zip(toks, toks[1:])))
+    return (strong or weak) and not any(t in _NO for t in toks) and not vague_quantity(text)
 
 
 _HUMAN_PHRASES = ("sales wale", "sales wala", "sales waale", "salesman", "sales man", "sales rep", "sales person",
@@ -1376,6 +2074,36 @@ _HUMAN_PHRASES = ("sales wale", "sales wala", "sales waale", "salesman", "sales 
 def asks_for_human(text: str) -> bool:
     low = (text or "").lower()
     return any(p in low for p in _HUMAN_PHRASES)
+
+
+# What Priya says when she offers the retailer a person or a call back (any language: she often keeps the English
+# words). Used only with her line ending in a question AND the retailer's clear yes right after it.
+_OFFER_PERSON = _HUMAN_PHRASES + ("sales team", "sales executive", "team member", "someone from", "सेल्स", "रिप्रेज़ेंटेटिव",
+                                  "रिप्रेजेंटेटिव", "प्रतिनिधि", "सेल्स टीम", "రిప్రజెంటేటివ్", "ప్రతినిధి", "టీమ్",
+                                  "பிரதிநிதி", "விற்பனை", "ಪ್ರತಿನಿಧಿ", "ಸೇಲ್ಸ್", "પ્રતિનિધિ", "প্রতিনিধি")
+_OFFER_CALLBACK = ("call back", "callback", "call you back", "ring you back", "कॉल बैक", "वापस कॉल", "फिर से कॉल",
+                   "फिर कॉल", "दोबारा कॉल", "మళ్ళీ కాల్", "మళ్లీ కాల్", "కాల్ బ్యాక్", "திரும்ப அழைக்க", "மீண்டும் அழை",
+                   "ಮತ್ತೆ ಕರೆ", "wapas call", "dobara call", "phir call", "malli call")
+_CANCEL_WORDS = ("cancel", "kaincal", "कैंसिल", "रद्द", "radd", "रद", "cancel kar", "nahi chahiye", "नहीं चाहिए",
+                 "mat bhejo", "मत भेजो", "వద్దు", "రద్దు", "క్యాన్సిల్", "vendam", "வேண்டாம்", "ரத்து", "ಬೇಡ", "ರದ್ದು",
+                 "no order", "don't want", "do not want", "dont want")
+
+
+def offer_kind(agent_line: str) -> str | None:
+    """'PERSON' if Priya's line (a question) offers a sales rep / person, 'CALLBACK' if it offers a call back."""
+    low = (agent_line or "").lower()
+    if not ends_with_question(agent_line):
+        return None
+    if any(p in low for p in _OFFER_PERSON):
+        return "PERSON"
+    if any(p in low for p in _OFFER_CALLBACK):
+        return "CALLBACK"
+    return None
+
+
+def wants_to_cancel(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in _CANCEL_WORDS)
 
 
 CANCELLED_OUTCOMES = {"ORDER_CANCELLED", "CANCELLED_BEFORE_CONFIRM"}
@@ -1423,7 +2151,7 @@ _UPDATE_WORDS = ("updated", "update ho", "update kar", "badal diya", "badal di",
 
 
 _ADDED_WORDS = ("added", "have add", "add kar diya", "add kar di", "add ho gaya", "jod diya", "jod di", "note kar liya",
-                "add chesanu", "add chesaanu", "add chesa", "add chesam", "add chesesanu", "add chesindi",
+                "note kar liye", "note kar li ", "add kar liye", "add kar li ", "add chesanu", "add chesaanu", "add chesa", "add chesam", "add chesesanu", "add chesindi",
                 "book chesanu", "note chesanu", "add pannitten", "add panniten", "serthuten", "add maadide",
                 "ऐड कर दिया", "ऐड कर दी", "जोड़ दिया", "जोड़ दी", "नोट कर लिया", "యాడ్ చేశాను", "యాడ్ చేసాను",
                 "జోడించాను", "చేర్చాను", "నోట్ చేసుకున్నాను")

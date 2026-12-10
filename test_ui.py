@@ -94,13 +94,35 @@ def test_dnc_and_unknown_are_refused(tmp_path):
     assert c.post("/api/call/hangup").status_code == 409
 
 
-def test_model_error_is_shown_and_call_can_end(tmp_path):
+def test_model_error_is_shown_and_call_can_end(tmp_path, monkeypatch):
+    """Gemini busy (429/503) beyond retries and the fallback model: no error page. The retailer gets the apology
+    line, a callback is booked, the call is logged; the console shows the retries and the failure."""
+    import voice_agent
+    monkeypatch.setattr(voice_agent, "RETRY_DELAYS_S", (0.0,))
     c = _app(tmp_path, boom=True)
     r = c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
-    assert r.status_code == 502 and "429" in r.json()["detail"]
+    assert r.status_code == 200 and "technical problem" in r.json()["reply"]
     ev = c.get("/api/events").json()["events"]
+    assert sum(e["kind"] == "retry" for e in ev) == 4                       # 2 tries x (main + fallback model)
     assert any(e["kind"] == "error" and "429" in e["data"]["message"] for e in ev)
-    assert c.post("/api/call/hangup").json()["outcome"] == "NO_ORDER"
+    ended = [e for e in ev if e["kind"] == "call_ended"]
+    assert ended and ended[0]["data"]["outcome"] == "TECHNICAL_FAILURE_CALLBACK"
+    assert "TECHNICAL_FAILURE" in (tmp_path / "callbacks.jsonl").read_text(encoding="utf-8")
+
+
+def test_bad_request_is_not_retried(tmp_path):
+    from voice_agent import generate_with_retry
+
+    class Bad:
+        class models:
+            calls = 0
+            @staticmethod
+            def generate_content(**kw):
+                Bad.models.calls += 1
+                raise ValueError("400 INVALID_ARGUMENT: bad schema")
+    with pytest.raises(ValueError):
+        generate_with_retry(Bad(), "m", [], None, delays=(0.0,))
+    assert Bad.models.calls == 1
 
 
 def test_broken_output_files_do_not_break_the_page(tmp_path):
@@ -129,3 +151,44 @@ def test_priya_can_end_a_text_call(tmp_path):
     ev = c.get("/api/events").json()
     assert ev["events"][-1]["kind"] == "call_ended" and not ev["state"]["active"]
     assert c.post("/api/call/say", json={"text": "hello?"}).status_code == 409
+
+
+def test_second_call_transcript_reaches_an_open_page(tmp_path):
+    """guru 2026-12-09: after one call ended and a call to another retailer started, the page showed no transcript
+    (event numbers restarted at 1 while the page asked for events after the first call's last number)."""
+    script = [_resp(types.Part(text="Namaste! Kya Modern Kirana Store se baat ho rahi hai?")),
+              _resp(types.Part(text="Theek hai ji, dhanyavaad.")),
+              _resp(types.Part(text="Namaste! Kya Friends Provisions se baat ho rahi hai?"))]
+    c = _app(tmp_path, script)
+    c.post("/api/call/start", json={"retailer_id": "R002", "mode": "text"})
+    c.post("/api/call/say", json={"text": "Abhi time nahi hai"})
+    c.post("/api/call/hangup")
+    last = max(e["seq"] for e in c.get("/api/events").json()["events"])   # what the open page has seen
+    c.post("/api/call/start", json={"retailer_id": "R003", "mode": "text"})
+    new = c.get(f"/api/events?after={last}").json()["events"]
+    kinds = [e["kind"] for e in new]
+    assert kinds[0] == "call_started" and "agent_transcript" in kinds
+    assert all(e["seq"] > last for e in new)
+
+
+def test_followups_panel_api_and_status(tmp_path):
+    from data_engine import CallSession, DataStore
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.verified = True
+    s.note_user_turn("sales wale se baat karni hai")
+    s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION"})
+    s.close()
+    c = TestClient(create_app(store=store, client_factory=lambda: None, text_model="fake"))
+    b = c.get("/api/followups").json()
+    assert len(b["sales_team"]) == 1 and b["sales_team"][0]["retailer_name"] and b["redial"] == []
+    fid = b["sales_team"][0]["id"]
+    assert "R002" not in [r["Retailer_ID"] for r in c.get("/api/queue").json()]       # held for the sales team
+    assert c.post(f"/api/followups/{fid}/status", json={"status": "IN_PROGRESS"}).status_code == 200
+    assert c.get("/api/followups").json()["sales_team"][0]["status"] == "IN_PROGRESS"
+    assert c.post(f"/api/followups/{fid}/status", json={"status": "BOGUS"}).status_code == 400
+    assert c.post("/api/followups/CB-NOPE/status", json={"status": "DONE"}).status_code == 404
+    assert c.post(f"/api/followups/{fid}/status", json={"status": "DONE", "note": "rep called"}).status_code == 200
+    b = c.get("/api/followups").json()
+    assert b["sales_team"] == [] and b["closed"][0]["id"] == fid
+    assert "R002" in [r["Retailer_ID"] for r in c.get("/api/queue").json()]

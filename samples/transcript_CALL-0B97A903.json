@@ -1,0 +1,571 @@
+{
+  "call_id": "CALL-0B97A903",
+  "retailer_id": "R062",
+  "language": "Telugu",
+  "started_at": "2026-12-09T23:33:22",
+  "ended_at": "2026-12-09T23:37:36",
+  "outcome": "ORDER_PLACED",
+  "order_id": "ORD-20261209-2A2C6D",
+  "verified": true,
+  "cancelled_order_ids": [],
+  "unsaved_order_change": false,
+  "end_reason": "Retailer asked to disconnect the call.",
+  "tool_calls": 11,
+  "unclear_count": 0,
+  "retailer_turns": 18,
+  "opening_language": "Hindi",
+  "language_switches": [
+    {
+      "turn": 17,
+      "from": "Hindi",
+      "to": "Telugu",
+      "at": "2026-12-09T23:37:00"
+    }
+  ],
+  "claim_corrections": [],
+  "auto_escalations": [],
+  "held_back_replies": [
+    {
+      "turn": 8,
+      "text": "Bahut dhanyavaad! Aapka",
+      "why": "spoken_with_tool_call"
+    },
+    {
+      "turn": 18,
+      "text": "Sare andi, thondaralone",
+      "why": "spoken_with_tool_call"
+    }
+  ],
+  "reply_timing": [
+    {
+      "held_ms": 923,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 873,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 958,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 892,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 879,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 1143,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 858,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 1005,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 331,
+      "end": "dropped_tool_call"
+    },
+    {
+      "held_ms": 866,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 803,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 822,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 990,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 1190,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 1047,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 803,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 1242,
+      "end": "released_at_cap"
+    },
+    {
+      "held_ms": 24,
+      "end": "dropped_tool_call"
+    },
+    {
+      "held_ms": 1004,
+      "end": "released_at_cap"
+    }
+  ],
+  "turns": [
+    {
+      "turn": 0,
+      "speaker": "agent",
+      "text": "Namaste ji, main Marico se Priya bol rahi hoon. Kya yeh Ganesh Provision Store hai?"
+    },
+    {
+      "turn": 1,
+      "speaker": "retailer",
+      "text": "हां जी।"
+    },
+    {
+      "turn": 1,
+      "speaker": "agent",
+      "text": "Kya aapke paas baat karne ke liye do minute hain?"
+    },
+    {
+      "turn": 2,
+      "speaker": "retailer",
+      "text": "बोलो।"
+    },
+    {
+      "turn": 2,
+      "speaker": "agent",
+      "text": "Pichli baar aapne Saffola Oats 1 kg ke 16 packs liye the, is baar kitne chahiye?"
+    },
+    {
+      "turn": 3,
+      "speaker": "retailer",
+      "text": "इस बार वह नहीं चाहिए।"
+    },
+    {
+      "turn": 3,
+      "speaker": "agent",
+      "text": "Thik hai. Parachute Advansed Aloe Vera 200 ml ke pichli baar aapne 13 packs liye the, is baar kitne chahiye?"
+    },
+    {
+      "turn": 4,
+      "speaker": "retailer",
+      "text": "वह छोड़ दो।"
+    },
+    {
+      "turn": 4,
+      "speaker": "agent",
+      "text": "Nihar Naturals Coconut Oil 500 ml ke pichli baar aapne 17 packs liye the, is baar kitne bhejoon?"
+    },
+    {
+      "turn": 5,
+      "speaker": "retailer",
+      "text": "15"
+    },
+    {
+      "turn": 5,
+      "speaker": "agent",
+      "text": "Maine aapke order mein Nihar Naturals Coconut Oil 500 ml ke 15 packs add kar diye hain. Kya aapke customer Parachute Coconut Oil 500 ml bhi lete hain?"
+    },
+    {
+      "turn": 6,
+      "speaker": "retailer",
+      "text": "नहीं, नहीं चाहिए।"
+    },
+    {
+      "turn": 6,
+      "speaker": "agent",
+      "text": "Thik hai. Aapke order ka summary hai: Nihar Naturals Coconut Oil 500 ml ke 15 pieces, total value 2,220 rupees. Kya main yeh order confirm kar doon?"
+    },
+    {
+      "turn": 7,
+      "speaker": "retailer",
+      "text": "हां।"
+    },
+    {
+      "turn": 7,
+      "speaker": "agent",
+      "text": "Ek baar phir confirm kar lete hain. Nihar Naturals Coconut Oil 500 ml ke 15 pieces, total 2,220 rupees. Kya main ise confirm kar doon?"
+    },
+    {
+      "turn": 8,
+      "speaker": "retailer",
+      "text": "करो।"
+    },
+    {
+      "turn": 8,
+      "speaker": "agent",
+      "text": "order confirm ho gaya hai. Ab main call disconnect kar rahi hoon."
+    },
+    {
+      "turn": 9,
+      "speaker": "retailer",
+      "text": "एक मिनट, एक मिनट।"
+    },
+    {
+      "turn": 9,
+      "speaker": "agent",
+      "text": "Ji, kahiye. Main sun rahi hoon."
+    },
+    {
+      "turn": 10,
+      "speaker": "retailer",
+      "text": "एक क्वांटिटी बढ़ा दो।"
+    },
+    {
+      "turn": 10,
+      "speaker": "agent",
+      "text": "Pehle 15 pieces the, toh ab 16 pieces kar doon?"
+    },
+    {
+      "turn": 11,
+      "speaker": "retailer",
+      "text": "जी।"
+    },
+    {
+      "turn": 11,
+      "speaker": "agent",
+      "text": "Ab aapka total 16 pieces ke liye 2,368 rupees ho gaya hai. Kya main ise confirm kar doon?"
+    },
+    {
+      "turn": 12,
+      "speaker": "retailer",
+      "text": "करो।"
+    },
+    {
+      "turn": 12,
+      "speaker": "agent",
+      "text": "Aapka order update ho gaya hai. Kya aapko kuch aur chahiye, ya main call disconnect karoon?"
+    },
+    {
+      "turn": 13,
+      "speaker": "retailer",
+      "text": "हम्म। पिछले ऑर्डर में"
+    },
+    {
+      "turn": 14,
+      "speaker": "retailer",
+      "text": "यह क्वांटिटी कम आया था।"
+    },
+    {
+      "turn": 14,
+      "speaker": "agent",
+      "text": "Iske liye main maafi chahti hoon. Maine aapki complaint note kar li hai aur team ise check kar legi. Kya aapko kuch aur chahiye, ya main call disconnect karoon?"
+    },
+    {
+      "turn": 15,
+      "speaker": "retailer",
+      "text": "Mainne friend Telugu mein baat karta chahiye."
+    },
+    {
+      "turn": 16,
+      "speaker": "retailer",
+      "text": "उनसे बात कर।"
+    },
+    {
+      "turn": 16,
+      "speaker": "agent",
+      "text": "matladudam. Cheppandi Marico nundi meeru emi aashistunnaru?"
+    },
+    {
+      "turn": 17,
+      "speaker": "retailer",
+      "text": "Em ledu, oorikane Telugu lo matladatara leda ani chusa."
+    },
+    {
+      "turn": 17,
+      "speaker": "agent",
+      "text": "Sare andi, meeru Telugu lo matladagalaranu ani parikincharu. Inkemiaina sahayam kavala, leka call disconnect cheyamantara?"
+    },
+    {
+      "turn": 18,
+      "speaker": "retailer",
+      "text": "कट से।"
+    },
+    {
+      "turn": 18,
+      "speaker": "agent",
+      "text": "malli kaluddam. సెలవు!"
+    }
+  ],
+  "tool_calls_detail": [
+    {
+      "t": "2026-12-09T23:33:37",
+      "turn": 1,
+      "tool": "verify_retailer_identity",
+      "args": {
+        "is_verified": true
+      },
+      "result": {
+        "ok": true,
+        "verified": true,
+        "recommendations": [
+          {
+            "sku_id": "P010",
+            "product": "Saffola Oats 1 kg",
+            "selling_unit": "piece",
+            "last_qty": 16,
+            "previous_qty": 13,
+            "avg_monthly_qty": 16,
+            "days_since_last_order": 38,
+            "depletion": 1.27,
+            "suggested_qty": 18,
+            "available_stock": 18,
+            "unit_price_inr": 280.0,
+            "reason": "last ordered 38 days ago (16 units); sells ~16/month"
+          },
+          {
+            "sku_id": "P005",
+            "product": "Parachute Advansed Aloe Vera 200 ml",
+            "selling_unit": "piece",
+            "last_qty": 13,
+            "previous_qty": 7,
+            "avg_monthly_qty": 11,
+            "days_since_last_order": 38,
+            "depletion": 1.07,
+            "suggested_qty": 14,
+            "available_stock": 91,
+            "unit_price_inr": 100.0,
+            "reason": "last ordered 38 days ago (13 units); sells ~11/month"
+          },
+          {
+            "sku_id": "P018",
+            "product": "Nihar Naturals Coconut Oil 500 ml",
+            "selling_unit": "piece",
+            "last_qty": 17,
+            "previous_qty": 23,
+            "avg_monthly_qty": 21,
+            "days_since_last_order": 24,
+            "depletion": 0.99,
+            "suggested_qty": 17,
+            "available_stock": 43,
+            "unit_price_inr": 148.0,
+            "reason": "last ordered 24 days ago (17 units); sells ~21/month"
+          }
+        ],
+        "typical_order_value_inr": 17515,
+        "instruction": "Ask permission for 2 minutes, then discuss replenishment using these lines. Quote last quantities from the data, never invent them."
+      }
+    },
+    {
+      "t": "2026-12-09T23:34:27",
+      "turn": 5,
+      "tool": "search_sku_and_stock",
+      "args": {
+        "query": "Nihar Naturals Coconut Oil 500 ml"
+      },
+      "result": {
+        "ok": true,
+        "candidates": [
+          {
+            "sku_id": "P018",
+            "product": "Nihar Naturals Coconut Oil 500 ml",
+            "brand": "Nihar",
+            "pack_size": "500 ml",
+            "selling_unit": "piece",
+            "unit_price_inr": 148.0,
+            "available_stock": 43,
+            "in_stock": true,
+            "retailer_usually_buys": true
+          }
+        ],
+        "needs_clarification": false
+      }
+    },
+    {
+      "t": "2026-12-09T23:34:28",
+      "turn": 5,
+      "tool": "update_cart",
+      "args": {
+        "action": "add",
+        "sku_id": "P018",
+        "unit": "piece",
+        "qty": 15
+      },
+      "result": {
+        "ok": true,
+        "line": {
+          "sku_id": "P018",
+          "product": "Nihar Naturals Coconut Oil 500 ml",
+          "qty": 15,
+          "selling_unit": "piece",
+          "unit_price_inr": 148.0,
+          "line_value_inr": 2220.0
+        },
+        "cart": {
+          "lines": [
+            {
+              "sku_id": "P018",
+              "product": "Nihar Naturals Coconut Oil 500 ml",
+              "qty": 15,
+              "selling_unit": "piece",
+              "unit_price_inr": 148.0,
+              "line_value_inr": 2220.0
+            }
+          ],
+          "total_value_inr": 2220.0
+        },
+        "cross_sell_hint": {
+          "sku_id": "P001",
+          "product": "Parachute Coconut Oil 500 ml",
+          "opportunity": "Parachute 200 ml to 500 ml trade-up",
+          "unit_price_inr": 176.0,
+          "available_stock": 26,
+          "instruction": "After the retailer finishes their core items, make ONE short, contextual suggestion. Accept a no immediately."
+        }
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:05",
+      "turn": 7,
+      "tool": "confirm_and_submit_order",
+      "args": {
+        "retailer_said_yes": true
+      },
+      "result": {
+        "ok": false,
+        "error": "readback_required",
+        "message": "The cart changed after the last read-back (or was never read back). Call get_cart_summary, read it back in full, and get an explicit yes.",
+        "NOT_DONE": "THE ORDER IS NOT PLACED. Do not tell the retailer it is confirmed or placed. Fix what the error says, then ask again and wait for their yes."
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:05",
+      "turn": 7,
+      "tool": "get_cart_summary",
+      "args": {},
+      "result": {
+        "ok": true,
+        "lines": [
+          {
+            "sku_id": "P018",
+            "product": "Nihar Naturals Coconut Oil 500 ml",
+            "qty": 15,
+            "selling_unit": "piece",
+            "unit_price_inr": 148.0,
+            "line_value_inr": 2220.0
+          }
+        ],
+        "total_value_inr": 2220.0,
+        "instruction": "Read back EVERY line (product, pack size, quantity) and the total, then ask for an explicit yes. If they correct anything, update the cart and read back again."
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:21",
+      "turn": 8,
+      "tool": "confirm_and_submit_order",
+      "args": {
+        "retailer_said_yes": true
+      },
+      "result": {
+        "ok": true,
+        "order_id": "ORD-20261209-2A2C6D",
+        "total_value_inr": 2220.0,
+        "file": "outputs/orders/ORD-20261209-2A2C6D.json",
+        "instruction": "Thank the retailer and close."
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:22",
+      "turn": 8,
+      "tool": "end_call",
+      "args": {
+        "reason": "Order successfully placed."
+      },
+      "result": {
+        "ok": false,
+        "error": "retailer_not_asked",
+        "message": "The retailer has not spoken since the outcome. Ask if they need anything else or whether you may end the call, then STOP and wait for their answer.",
+        "NOT_DONE": "THE CALL IS STILL ON. Do not say goodbye yet. Finish what the message says first."
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:37",
+      "turn": 10,
+      "tool": "update_cart",
+      "args": {
+        "unit": "piece",
+        "sku_id": "P018",
+        "action": "update",
+        "qty": 16
+      },
+      "result": {
+        "ok": false,
+        "error": "quantity_not_stated",
+        "retailer_said": "एक क्वांटिटी बढ़ा दो।",
+        "message": "NOT ADDED: the number 16 is not in what the retailer said. Do not say it is added. Do not ask an open 'how many?' again. Say back the number you think they meant and ask if it is right (meaning: '16 pieces, correct?'), then wait. Once they say yes to that number, call update_cart again.",
+        "NOT_DONE": "THE ITEM WAS NOT ADDED OR CHANGED. Do not say it was added. Tell the retailer what happened."
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:45",
+      "turn": 11,
+      "tool": "update_cart",
+      "args": {
+        "unit": "piece",
+        "qty": 16,
+        "action": "update",
+        "sku_id": "P018"
+      },
+      "result": {
+        "ok": true,
+        "line": {
+          "sku_id": "P018",
+          "product": "Nihar Naturals Coconut Oil 500 ml",
+          "qty": 16,
+          "selling_unit": "piece",
+          "unit_price_inr": 148.0,
+          "line_value_inr": 2368.0
+        },
+        "cart": {
+          "lines": [
+            {
+              "sku_id": "P018",
+              "product": "Nihar Naturals Coconut Oil 500 ml",
+              "qty": 16,
+              "selling_unit": "piece",
+              "unit_price_inr": 148.0,
+              "line_value_inr": 2368.0
+            }
+          ],
+          "total_value_inr": 2368.0
+        },
+        "order_status": "PLACED_CHANGE_NOT_SAVED",
+        "updated_order_total_inr": 2368.0,
+        "instruction": "NOT SAVED YET. This changes placed order ORD-20261209-2A2C6D. Read back the full updated order from 'cart' (every line and the new total) and ask for a yes. As soon as they say yes, call confirm_and_submit_order: only that saves the change. Never say the order is updated before it returns ok. Until then the original order stands."
+      }
+    },
+    {
+      "t": "2026-12-09T23:35:57",
+      "turn": 12,
+      "tool": "confirm_and_submit_order",
+      "args": {
+        "retailer_said_yes": true
+      },
+      "result": {
+        "ok": true,
+        "order_id": "ORD-20261209-2A2C6D",
+        "status": "order_updated",
+        "revision": 2,
+        "total_value_inr": 2368.0,
+        "file": "outputs/orders/ORD-20261209-2A2C6D.json",
+        "instruction": "Tell them the order is updated, then ask if there is anything else."
+      }
+    },
+    {
+      "t": "2026-12-09T23:37:21",
+      "turn": 18,
+      "tool": "end_call",
+      "args": {
+        "reason": "Retailer asked to disconnect the call."
+      },
+      "result": {
+        "ok": true,
+        "instruction": "Say one short, warm goodbye in their language now. Nothing else."
+      }
+    }
+  ]
+}

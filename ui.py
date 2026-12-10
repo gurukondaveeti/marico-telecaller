@@ -2,7 +2,8 @@
 ui.py — Layer 4: demo console for the GT telecalling agent.
 
 One local web page, three panels, so judges can SEE the business logic while Priya talks:
-  left    call queue (DNC excluded, urgency-ranked) + the selected retailer's pre-call brief
+  left    call queue (DNC excluded, due callbacks first, then urgency-ranked), follow-ups (Priya redials / sales
+          team / closed, with owner, due time, status) + the selected retailer's pre-call brief
   middle  live transcript (language switches and guard corrections inline) + text box for text mode
   right   live cart with billing prices and total, every tool call (OK / BLOCKED + reason), outputs, KPIs
 
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import itertools
 import json
 import threading
 import time
@@ -61,6 +63,11 @@ class SayReq(BaseModel):
     text: str
 
 
+class StatusReq(BaseModel):
+    status: str
+    note: str = ""
+
+
 class Console:
     """Holds the single active demo call and the event feed the page polls."""
 
@@ -72,6 +79,10 @@ class Console:
         self.text_model, self.live_model = text_model, live_model
         self.lock = threading.Lock()
         self.events: list[dict] = []
+        # Event numbers keep counting across calls. They used to restart at 1 for every call while the open page
+        # kept asking for "events after <last number of the previous call>", so the second call's transcript did
+        # not show until it had more events than the first call (guru, 2026-12-09).
+        self._seq = itertools.count(1)
         self.session: CallSession | None = None
         self.agent: TextAgent | None = None
         self.mode: str | None = None
@@ -80,7 +91,7 @@ class Console:
 
     # ── events ──────────────────────────────────────────────────────────────
     def emit(self, kind: str, data: dict) -> None:
-        ev = {"seq": len(self.events) + 1, "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
+        ev = {"seq": next(self._seq), "t": time.strftime("%H:%M:%S"), "kind": kind, "data": data}
         if self.session is not None:
             ev["state"] = self.snapshot_state()
         self.events.append(ev)
@@ -123,7 +134,10 @@ class Console:
         client = self.client_factory() if self.client_factory else None
         self.agent = TextAgent(self.session, client=client, model=self.text_model, on_event=self.emit)
         with self.lock:
-            return self.agent.opening()
+            reply = self.agent.opening()
+        if self.session.ended:  # e.g. the model was unavailable: apology shown, callback booked
+            self.emit("call_ended", self.session.close())
+        return reply
 
     def say(self, text: str) -> str:
         if not self._busy() or self.mode != "text" or self.agent is None:
@@ -149,7 +163,7 @@ class Console:
     def queue(self, respect_window: bool) -> list[dict]:
         rows = self.engine.call_queue(respect_window=respect_window)
         keep = ("Retailer_ID", "Retailer_Name", "City", "Retailer_Segment", "Preferred_Language",
-                "Preferred_Calling_Window", "lateness", "urgency", "in_window")
+                "Preferred_Calling_Window", "lateness", "value_weight", "urgency", "in_window", "callback_due")
         return [{k: r.get(k) for k in keep} for r in rows]
 
     def retailer(self, rid: str) -> dict:
@@ -161,6 +175,17 @@ class Console:
                 "history": [{k: h[k] for k in ("SKU_ID", "Product_Name", "Pack_Size", "Last_Order_Quantity_Units",
                                                 "Average_Monthly_Quantity_Units", "Days_Since_Last_Order")}
                             for h in self.store.history(rid)]}
+
+    def follow_ups(self) -> dict:
+        return self.engine.follow_ups.board()
+
+    def set_follow_up(self, fid: str, status: str, note: str = "") -> dict:
+        status = status.upper()
+        if status not in {"OPEN", "IN_PROGRESS", "DONE", "CANCELLED"}:
+            raise HTTPException(400, "status must be OPEN, IN_PROGRESS, DONE or CANCELLED")
+        if not any(i["id"] == fid for i in self.engine.follow_ups.all()):
+            raise HTTPException(404, "Unknown follow-up")
+        return self.engine.follow_ups.set_status(fid, status, by="console", note=note)
 
     def outputs(self) -> dict:
         out = self.store.out_dir
@@ -255,6 +280,14 @@ def create_app(store: DataStore | None = None, client_factory: Callable[[], Any]
         return {"events": [e for e in con.events if e["seq"] > after],
                 "state": con.snapshot_state() if con.session else {"active": False}}
 
+    @app.get("/api/followups")
+    def followups():
+        return con.follow_ups()
+
+    @app.post("/api/followups/{fid}/status")
+    def followup_status(fid: str, req: StatusReq):
+        return con.set_follow_up(fid, req.status, req.note)
+
     @app.get("/api/outputs")
     def outputs():
         return con.outputs()
@@ -305,6 +338,11 @@ button:disabled{opacity:.45;cursor:default}
 .status{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
 .empty,.tm{color:var(--mute);font-size:12px}
 details{font-size:12px}summary{cursor:pointer;color:var(--mute)}pre{white-space:pre-wrap;font-size:11px;margin:6px 0}
+.q.cb{background:#fff8ec}.fu{padding:6px 8px;border-radius:7px;border:1px solid var(--line);margin-bottom:6px;font-size:12px}
+.fu .h{display:flex;gap:6px;align-items:center;flex-wrap:wrap}.fu .h b{font-size:13px}.fu .r{color:var(--mute);margin-top:2px}
+.fu button{padding:2px 8px;font-size:11px;margin-left:auto}.fu button+button{margin-left:4px}
+.fu.over{border-color:#f0c36d}.ftabs{display:flex;gap:6px;margin-bottom:6px}.ftabs button{padding:3px 9px;font-size:12px}
+.ftabs button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
 </style></head><body>
 <header><div><h1>GT Telecalling Agent · demo console</h1><div class="sub">LLM owns the conversation · Python owns the facts (stock at mapped distributor, billing price, explicit confirmation)</div></div>
 <div class="kpis" id="kpis"></div></header>
@@ -312,6 +350,9 @@ details{font-size:12px}summary{cursor:pointer;color:var(--mute)}pre{white-space:
  <section class="col">
   <div class="card" style="flex:1"><h2>Call queue <input id="rid" placeholder="R002" title="Open any retailer by ID" style="width:62px;font:inherit;font-size:12px;padding:2px 6px;border:1px solid var(--line);border-radius:6px"><label style="margin-left:auto;font-weight:400;text-transform:none"><input type="checkbox" id="win"> in calling window now</label></h2>
    <div class="scroll" id="queue"></div></div>
+  <div class="card" style="max-height:34%"><h2>Follow-ups <span id="fucount" style="text-transform:none;font-weight:400"></span></h2>
+   <div class="ftabs"><button id="tRed" class="on">Priya redials</button><button id="tSales">Sales team</button><button id="tDone">Closed</button></div>
+   <div class="scroll" id="followups"><div class="empty">Callbacks appear here with their owner, due time and status.</div></div></div>
   <div class="card brief" style="flex:1"><h2>Pre-call brief</h2><div class="scroll" id="brief"><div class="empty">Pick a retailer.</div></div></div>
  </section>
  <section class="col">
@@ -339,7 +380,7 @@ const esc=s=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&g
 async function api(p,o){const r=await fetch(p,o);const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||r.statusText);return j}
 const post=(p,b)=>api(p,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b||{})});
 async function loadQueue(){const q=await api("/api/queue?respect_window="+$("win").checked);
- $("queue").innerHTML=q.length?q.map(r=>`<div class="q ${r.Retailer_ID===sel?"sel":""}" data-id="${r.Retailer_ID}"><div class="n">${esc(r.Retailer_Name)} <span class="m">${r.Retailer_ID}</span></div><div class="u" title="urgency = days since last order ÷ purchase frequency × value weight">${r.urgency}</div><div class="m">${esc(r.City)} · ${esc(r.Preferred_Language)} · ${esc(r.Preferred_Calling_Window)}</div><div class="m">${esc(r.Retailer_Segment)}</div></div>`).join(""):'<div class="empty">No retailer is in their calling window right now.</div>';
+ $("queue").innerHTML=q.length?q.map(r=>`<div class="q ${r.Retailer_ID===sel?"sel":""} ${r.callback_due?"cb":""}" data-id="${r.Retailer_ID}"><div class="n">${esc(r.Retailer_Name)} <span class="m">${r.Retailer_ID}</span>${r.callback_due?` <span class="pill warn" title="${esc(r.callback_due.reason)}">callback due ${esc(String(r.callback_due.due_at).slice(11,16))}${r.callback_due.attempts?" · try "+(r.callback_due.attempts+1):""}</span>`:""}</div><div class="u" title="urgency = lateness ${r.lateness} (days since last order ÷ purchase frequency) × value weight ${r.value_weight} (average of typical order and monthly sales, each vs the median)">${r.urgency}</div><div class="m">${esc(r.City)} · ${esc(r.Preferred_Language)} · ${esc(r.Preferred_Calling_Window)}</div><div class="m">${esc(r.Retailer_Segment)}</div></div>`).join(""):'<div class="empty">No retailer is in their calling window right now.</div>';
  document.querySelectorAll(".q").forEach(e=>e.onclick=()=>pick(e.dataset.id))}
 async function pick(id){sel=id;loadQueue();const d=await api("/api/retailer/"+id);const p=d.brief.public,g=d.brief.gated;
  const recs=g.recommendations.map(r=>`<tr><td>${esc(r.product)}</td><td class="r">${r.last_qty}</td><td class="r"><b>${r.suggested_qty}</b></td><td class="r">${r.available_stock}</td><td class="r">${inr(r.unit_price_inr)}</td></tr>`).join("");
@@ -370,9 +411,11 @@ async function poll(){try{const r=await api("/api/events?after="+after);for(cons
   else if(e.kind==="tool")addTool(d,e.t);
   else if(e.kind==="language")addSys("Retailer switched to "+d.lang+": agent told to follow");
   else if(e.kind==="correction")addSys("Guard: false claim caught, agent told to correct herself","warn");
-  else if(e.kind==="held_back")addSys("Held back (she had asked a question, not spoken): "+e.data.text);
+  else if(e.kind==="held_back")addSys("Held back, not played to the retailer: "+e.data.text);
   else if(e.kind==="call_started"){$("transcript").innerHTML="";$("tools").innerHTML="";addSys(`Call started (${d.mode}, ${d.model})`)}
-  else if(e.kind==="call_ended"){addSys(`Call ended: ${d.outcome||""}${d.order_id?" · "+d.order_id:""}`);refreshSide()}
+  else if(e.kind==="call_ended"){addSys(`Call ended: ${d.outcome||""}${d.order_id?" · "+d.order_id:""}`+((d.callbacks||[]).length?` · callback for ${d.callbacks.map(c=>c.owner).join(", ")}`:""));refreshSide();loadFu();loadQueue()}
+  else if(e.kind==="line")addSys({nudge:"Line silent: Priya asks if they can hear her",no_reply:"Still silent: short goodbye, then the call ends with a callback",wrap_up:"6 minutes: Priya wraps up from her next reply",hard_stop:"8 minutes: one goodbye, then the call ends",cut:"Call ended by the time limit"}[e.data.action]||e.data.action,"warn");
+  else if(e.kind==="retry")addSys(`Gemini busy (${d.error}), retrying ${d.model}, attempt ${d.attempt}`,"warn")
   else if(e.kind==="error")addSys(d.message,"bad")}
  renderState(r.state)}catch(err){}setTimeout(poll,700)}
 async function refreshSide(){const k=await api("/api/kpis");
@@ -380,16 +423,32 @@ async function refreshSide(){const k=await api("/api/kpis");
  const o=await api("/api/outputs");const blk=(t,arr,f)=>arr.length?`<details open><summary>${t} (${arr.length})</summary>${arr.map(f).join("")}</details>`:"";
  $("outputs").innerHTML=blk("Orders (OMS JSON)",o.orders,x=>`<details><summary>${esc(x.order_id)} · ${esc(x.retailer_name)} · ${inr(x.total_value_inr)} · ${esc(x.confirmation_status)}</summary><pre>${esc(JSON.stringify(x,null,2))}</pre></details>`)
  +blk("Cancellations",o.cancellations,x=>`<pre>${esc(x.reason_category||x.type)} · ${esc(x.details||x.retailer_words_after_request||x.retailer_words||"")}${x.improvement_suggestion?" · improve: "+esc(x.improvement_suggestion):""}</pre>`)
- +blk("Callbacks",o.callbacks,x=>`<pre>${esc(x.retailer_id)} · ${esc(x.preferred_time)} · ${esc(x.reason)}</pre>`)
+ +blk("Callbacks",o.callbacks,x=>`<pre>${esc(x.retailer_id)} · ${esc(x.owner||"")} · due ${esc(String(x.due_at||x.preferred_time||"").replace("T"," "))} · ${esc(x.reason)}</pre>`)
  +blk("Escalations",o.escalations,x=>`<pre>${esc(x.type)} · ${esc(x.retailer_id)} · ${esc(x.details)}</pre>`)
  +blk("Market insights",o.insights,x=>`<pre>${esc(x.retailer_id)} · ${esc(x.details)}</pre>`)
  +blk("Do-not-call updates",o.dnc_updates,x=>`<pre>${esc(x.retailer_id)} · ${esc(x.reason)}</pre>`)||'<div class="empty">Orders, callbacks, escalations and insights appear here.</div>'}
+let fuTab="redial",fuData=null;
+const when=s=>{s=String(s||"");return s.slice(5,10).split("-").reverse().join("/")+" "+s.slice(11,16)};
+function fuItem(i){const kind=i.kind==="CALLBACK"?"":`<span class="pill">${i.kind==="COMPLAINT_CHECK"?"complaint check":"discount note"}</span>`;
+ const st=i.status==="IN_PROGRESS"?'<span class="pill warn">in progress</span>':i.status==="ATTEMPT_FAILED"?`<span class="pill warn">not reached ×${i.attempts}</span>`:i.status==="OPEN"?'<span class="pill">open</span>':`<span class="pill ${i.status==="DONE"?"ok":""}">${esc(i.status.toLowerCase().replace(/_/g," "))}</span>`;
+ const btn=i.status==="DONE"||i.status==="CANCELLED"||i.status==="HANDED_TO_HUMAN"?"":(i.lane==="HUMAN"&&i.status!=="IN_PROGRESS"?`<button data-fu="${i.id}" data-st="IN_PROGRESS">Start</button>`:"")+`<button data-fu="${i.id}" data-st="DONE">Done</button>`;
+ const cart=i.open_cart&&i.open_cart.length?` · open cart: ${i.open_cart.map(l=>esc(l.qty+" × "+(l.product||l.sku_id))).join(", ")}`:"";
+ return `<div class="fu ${i.overdue?"over":""}"><div class="h"><b>${esc(i.retailer_name||i.retailer_id)}</b><span class="m">${esc(i.retailer_id)}</span>${kind}${st}${btn}</div>
+ <div class="r">${esc(i.owner)} · due ${when(i.due_at)}${i.overdue?" (overdue)":""}${i.outside_window?" · outside calling window, retailer asked":""}${i.no_callback?" · no call promised":""}</div>
+ <div class="r">${esc(i.reason||"")}${i.preferred_time&&!String(i.preferred_time).startsWith("as soon")?" · asked: "+esc(i.preferred_time):""}${i.order_id?" · order "+esc(i.order_id):""}${cart}</div></div>`}
+function renderFu(){if(!fuData)return;const list=fuTab==="redial"?fuData.redial:fuTab==="sales"?fuData.sales_team:fuData.closed;
+ $("fucount").textContent=`· ${fuData.redial.length} redial · ${fuData.sales_team.length} sales team`;
+ ["tRed","tSales","tDone"].forEach((id,k)=>$(id).classList.toggle("on",["redial","sales","closed"][k]===fuTab));
+ $("followups").innerHTML=list.length?list.map(fuItem).join(""):`<div class="empty">${fuTab==="redial"?"No redial pending. Cut calls, unconfirmed carts and \"call me later\" land here.":fuTab==="sales"?"Nothing for the sales team. Sales-rep requests, half-done cancels, complaints and discount asks land here.":"Nothing closed yet."}</div>`;
+ document.querySelectorAll("[data-fu]").forEach(b=>b.onclick=async()=>{try{await post(`/api/followups/${b.dataset.fu}/status`,{status:b.dataset.st});await loadFu();loadQueue()}catch(e){addSys(e.message,"bad")}})}
+async function loadFu(){fuData=await api("/api/followups");renderFu()}
+$("tRed").onclick=()=>{fuTab="redial";renderFu()};$("tSales").onclick=()=>{fuTab="sales";renderFu()};$("tDone").onclick=()=>{fuTab="closed";renderFu()};
 async function start(mode){busy=true;buttons();try{await post("/api/call/start",{retailer_id:sel,mode});if(mode==="voice")addSys("Speak now: the agent is listening on this computer's microphone.")}catch(e){addSys(e.message,"bad")}busy=false;buttons()}
 async function say(){const v=$("sayIn").value.trim();if(!v)return;$("sayIn").value="";busy=true;buttons();try{await post("/api/call/say",{text:v})}catch(e){addSys(e.message,"bad")}busy=false;buttons();$("sayIn").focus()}
 $("bText").onclick=()=>start("text");$("bVoice").onclick=()=>start("voice");
 $("bHang").onclick=async()=>{try{await post("/api/call/hangup")}catch(e){addSys(e.message,"bad")}};
 $("bSay").onclick=say;$("sayIn").onkeydown=e=>{if(e.key==="Enter")say()};$("win").onchange=loadQueue;$("rid").onkeydown=e=>{if(e.key==="Enter"&&e.target.value.trim())pick(e.target.value.trim().toUpperCase()).catch(x=>addSys(x.message,"bad"))};
-loadQueue();refreshSide();poll();setInterval(refreshSide,8000);
+loadQueue();refreshSide();loadFu();poll();setInterval(refreshSide,8000);setInterval(()=>{loadFu();if(!state.active)loadQueue()},30000);
 </script></body></html>"""
 
 
