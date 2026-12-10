@@ -800,6 +800,7 @@ class CallSession:
     reply_timing: list = field(default_factory=list)  # voice: how long each reply was held before playing (ms)
     unclear_qty_streak: int = 0      # vague / "x or y" quantity blocks in a row (reset by a successful add)
     unclear_qty_blocks: int = 0      # total such blocks in the call
+    qty_block_counts: dict = field(default_factory=dict)  # (sku, qty) -> times update_cart was refused for it
     technical_failure_reason: str | None = None  # set when Gemini / the connection failed and a callback was booked
     runtime_end_kind: str | None = None  # NO_RESPONSE / MAX_CALL_LENGTH: the runtime ended the call itself
     line_events: list = field(default_factory=list)  # voice: silence nudges, wrap-up note, hard stop (with call time)
@@ -1615,6 +1616,22 @@ class CallSession:
         if prev and not ambiguous_quantity(prev) and not vague_quantity(prev) and not garbled_speech(prev) \
                 and wanted & spoken_numbers(prev):
             return None  # number given in the previous turn (e.g. before a pack-size question)
+        key = (product.get("SKU_ID") or product.get("Product_Name"), n_units)
+        self.qty_block_counts[key] = tries = self.qty_block_counts.get(key, 0) + 1
+        if tries >= 3:  # CALL-24701808: the same refusal 13 times and the same question over and over
+            if not any(e["type"] == "UNCLEAR_INPUT" for e in self.auto_escalations):
+                self._auto_escalate("UNCLEAR_INPUT", f"{tries} refusals for {n_units} x {product.get('Product_Name')}: "
+                                                     f"the number was never clear (retailer said \"{cur.strip()[:80]}\")")
+            return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120], "asked_times": tries,
+                    "message": f"NOT ADDED, and you have asked {tries} times. Stop asking about this item. Apologise "
+                               "once, say the sales team will confirm this item with them, and carry on with the rest of "
+                               "the order. Do not say it is added."}
+        if tries == 2:
+            return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120], "asked_times": tries,
+                    "message": f"NOT ADDED, and you have already asked about this number once. Do NOT repeat that "
+                               f"question. Ask ONE short new question that gives the number in digits and in words "
+                               f"together (meaning: '{n_units}, that is {n_units} {unit_word}s, right?') and wait. "
+                               "Do not say it is added."}
         return {"ok": False, "error": "quantity_not_stated", "retailer_said": cur.strip()[:120],
                 "message": f"NOT ADDED: the number {n_units} is not in what the retailer said. Do not say it is added. "
                            f"Do not ask an open 'how many?' again. Say back the number you think they meant and ask "
@@ -1901,12 +1918,24 @@ _QTY_UNITS = {"piece", "pieces", "pc", "pcs", "peice", "packet", "packets", "pac
               "kg", "litre", "liter", "litres", "unit", "units", "sachet", "sachets", "jar", "jars", "tube", "tubes",
               "nag", "pisulu", "peeculu", "piecelu", "packetlu", "पीस", "पैकेट", "डिब्बा", "పీసులు", "పీస్", "ప్యాకెట్లు", "ప్యాకెట్"}
 _QTY_LEAD = {"sirf", "bas", "only", "just", "kewal"}
+# "do" is 2, but also the verb "give" (kar do, de do, bhej do). It counts as 2 only before a pack word, a pack size
+# ("do 1-litre pack", "do 500 ml") or a take word ("do le lunga", "do chahiye") (CALL-24701808: 13 blocks).
+_TAKE_WORDS = {"le", "lunga", "lungi", "lena", "lenge", "lelo", "bhej", "bhejo", "bhejna", "chahiye", "chahie", "chaiye",
+               "chahiyen", "लूंगा", "लूँगा", "लूंगी", "चाहिए", "ले"}
+_MEASURES_ALWAYS = {"ml", "g", "gm", "gms", "gram", "grams", "ग्राम", "मिली"}      # a pack size, never a quantity
+_MEASURES_UNIT = {"l", "ltr", "litre", "liter", "litres", "liters", "kg", "kilo", "लीटर", "किलो"}  # size only before a pack word
+_PACK_WORDS = {"pack", "packs", "packet", "packets", "pouch", "pouches", "bottle", "bottles", "can", "cans", "jar", "jars",
+               "tin", "tins", "पैक", "पैकेट", "बोतल"}
+# short affirmatives that are only a yes when they are (nearly) the whole answer; never with a cancel word
+_YES_WEAK = {"karo", "करो"}
+_YES_PAIRS = {("kar", "do"), ("kar", "lo"), ("daal", "do"), ("dal", "do"), ("bhej", "do"), ("कर", "दो"), ("कर", "लो"),
+              ("डाल", "दो"), ("भेज", "दो")}
 _OR_WORDS = {"ya", "or", "athva", "athwa", "ki", "leda", "या", "अथवा", "లేదా", "அல்லது", "ಅಥವಾ", "নে"}
 _VAGUE = {"thoda", "thodi", "thode", "zyada", "jyada", "jada", "kam", "kuch", "few", "some", "more", "less",
           "around", "about", "approx", "approximately", "lagbhag", "roughly", "utna", "itna", "jitna", "same",
           "kaafi", "bahut", "konchem", "ekkuva", "takkuva", "thodasa",
           "थोड़ा", "थोड़ी", "ज़्यादा", "ज्यादा", "कम", "कुछ", "लगभग", "జాస్తి", "కొంచెం", "ఎక్కువ", "తక్కువ"}
-_YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "ok", "okay", "yes", "yeah",
+_YES = {"haan", "han", "haa", "ha", "hanji", "ji", "theek", "thik", "thick", "sahi", "सही", "ok", "okay", "yes", "yeah",
         "bilkul", "done", "pakka", "avunu", "sare", "sari", "houdu", "aama", "seri", "हाँ", "हां", "ठीक", "जी",
         "అవును", "సరే", "ಹೌದು", "ಸರಿ", "சரி", "ஆமா", "হয়", "aamam", "ஆமாம்", "ஆம்", "హా", "হ্যাঁ", "હા",
         "ହଁ", "ശരി", "അതെ",
@@ -1950,16 +1979,32 @@ def spoken_numbers(text: str) -> set:
     """Numbers the speaker actually said (digits or number words, any of our languages)."""
     toks = _qty_tokens(text)
     out = set()
+    sizes = _pack_size_positions(toks)
     for i, t in enumerate(toks):
         v = _token_number(t)
-        if v is None:
-            continue
+        if v is None or i in sizes:
+            continue  # a pack size ("1-litre pack", "500 ml") is never a quantity
         if t in _AMBIGUOUS_NUM:
             nxt = toks[i + 1] if i + 1 < len(toks) else ""
             prv = toks[i - 1] if i else ""
-            if not (nxt in _QTY_UNITS or prv in _QTY_LEAD or nxt in _OR_WORDS or prv in _OR_WORDS):
+            if not (nxt in _QTY_UNITS or nxt in _TAKE_WORDS or (i + 1) in sizes
+                    or prv in _QTY_LEAD or nxt in _OR_WORDS or prv in _OR_WORDS):
                 continue
         out.add(float(v))
+    return out
+
+
+def _pack_size_positions(toks: list[str]) -> set[int]:
+    """Indexes of the number tokens that are a pack size: '500 ml', '340 g', '1 litre pack(s)'. A bare '10 litre'
+    stays a quantity (the README litre rule: 10 L of a 1 L pack = 10 packs)."""
+    out = set()
+    for i, t in enumerate(toks[:-1]):
+        if not t.isdigit():
+            continue
+        m = toks[i + 1]
+        after = toks[i + 2] if i + 2 < len(toks) else ""
+        if m in _MEASURES_ALWAYS or (m in _MEASURES_UNIT and after in _PACK_WORDS):
+            out.add(i)
     return out
 
 
@@ -2014,7 +2059,10 @@ def says_goodbye(text: str) -> bool:
 
 def clear_yes(text: str) -> bool:
     toks = _qty_tokens(text)
-    return any(t in _YES for t in toks) and not any(t in _NO for t in toks) and not vague_quantity(text)
+    strong = any(t in _YES for t in toks)
+    weak = len(toks) <= 4 and not wants_to_cancel(text) and (
+        any(t in _YES_WEAK for t in toks) or any(pair in _YES_PAIRS for pair in zip(toks, toks[1:])))
+    return (strong or weak) and not any(t in _NO for t in toks) and not vague_quantity(text)
 
 
 _HUMAN_PHRASES = ("sales wale", "sales wala", "sales waale", "salesman", "sales man", "sales rep", "sales person",
@@ -2103,7 +2151,7 @@ _UPDATE_WORDS = ("updated", "update ho", "update kar", "badal diya", "badal di",
 
 
 _ADDED_WORDS = ("added", "have add", "add kar diya", "add kar di", "add ho gaya", "jod diya", "jod di", "note kar liya",
-                "add chesanu", "add chesaanu", "add chesa", "add chesam", "add chesesanu", "add chesindi",
+                "note kar liye", "note kar li ", "add kar liye", "add kar li ", "add chesanu", "add chesaanu", "add chesa", "add chesam", "add chesesanu", "add chesindi",
                 "book chesanu", "note chesanu", "add pannitten", "add panniten", "serthuten", "add maadide",
                 "ऐड कर दिया", "ऐड कर दी", "जोड़ दिया", "जोड़ दी", "नोट कर लिया", "యాడ్ చేశాను", "యాడ్ చేసాను",
                 "జోడించాను", "చేర్చాను", "నోట్ చేసుకున్నాను")

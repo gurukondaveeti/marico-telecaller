@@ -1180,3 +1180,69 @@ def test_offers_that_were_not_accepted_book_nothing(store, tmp_path):
         said(s, retailer, agent_before=agent)
         s.close()
     assert not (tmp_path / "callbacks.jsonl").exists()
+
+
+# ── CALL-24701808: "do" (2) and pack sizes, Devanagari/Hinglish yes (guru, 2026-12-10) ───────────────────
+def test_do_is_two_before_a_pack_word_size_or_take_word_but_not_in_kar_do():
+    from data_engine import spoken_numbers
+    assert spoken_numbers("Is baar bhi do le lunga.") == {2.0}
+    assert spoken_numbers("Saffola Active ke do 1-litre pack.") == {2.0}          # the 1 is the pack size
+    assert spoken_numbers("do 500 ml") == {2.0}
+    assert spoken_numbers("mujhe do chahiye") == {2.0} and spoken_numbers("do packet") == {2.0}
+    for verb in ["kar do", "de do", "bhej do", "Thik hai, kar do.", "wapas kar do"]:
+        assert spoken_numbers(verb) == set(), verb
+
+
+def test_pack_sizes_are_never_quantities_but_litres_alone_still_are():
+    from data_engine import spoken_numbers
+    assert spoken_numbers("500 ml ke 3 packets") == {3.0}
+    assert spoken_numbers("340 g ka peanut butter 3") == {3.0}
+    assert spoken_numbers("do 1-litre packs confirm kar doon?") == {2.0}           # Priya's own question
+    assert spoken_numbers("10 litre") == {10.0}                                    # README litre rule (10 x 1 L)
+
+
+def test_short_hindi_yes_forms_and_no_cancel_hijack():
+    from data_engine import clear_yes
+    for yes in ["सही।", "Karo.", "kar lo", "daal do", "Thik hai, kar do.", "haan karo", "करो"]:
+        assert clear_yes(yes), yes
+    for no in ["cancel karo", "mat karo", "nahi karo", "pehle ye karo aur woh bhi", "order cancel kar do", "nahi"]:
+        assert not clear_yes(no), no
+
+
+def test_call_24701808_saffola_two_packs_goes_in(tmp_path):
+    """Replay of the retailer's words: the same item was refused 13 times and Priya repeated herself."""
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.verified = True
+    sku = "P008"
+    s.note_agent_text("Aapko kitne Saffola Active chahiye?")
+    s.note_user_turn("Is baar bhi do le lunga.")
+    assert s.call_tool("update_cart", {"sku_id": sku, "qty": 2, "unit": "piece", "action": "add"})["ok"]
+    s2 = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s2.verified = True
+    s2.note_user_turn("Saffola Active chahiye")
+    r = s2.call_tool("update_cart", {"sku_id": sku, "qty": 2, "unit": "piece", "action": "add"})
+    assert r["error"] == "quantity_not_stated"                                    # still no number said
+    s2.note_agent_text("Toh main Saffola Active ke do 1-litre packs add kar doon?")
+    s2.note_user_turn("सही।")
+    assert s2.call_tool("update_cart", {"sku_id": sku, "qty": 2, "unit": "piece", "action": "add"})["ok"]
+
+
+def test_repeated_refusals_change_the_question_then_stop_and_escalate(tmp_path):
+    from data_engine import CallSession, DataStore
+    s = CallSession(DataStore(out_dir=tmp_path), "R002")
+    s.verified = True
+    msgs = []
+    for _ in range(3):
+        s.note_user_turn("haan wahi wala")                                         # never says a number
+        msgs.append(s.call_tool("update_cart", {"sku_id": "P008", "qty": 2, "unit": "piece", "action": "add"}))
+    assert all(m["error"] == "quantity_not_stated" for m in msgs)
+    assert "digits and in words" in msgs[1]["message"] and "Do NOT repeat" in msgs[1]["message"]
+    assert "Stop asking about this item" in msgs[2]["message"] and msgs[2]["asked_times"] == 3
+    assert [e["type"] for e in s.auto_escalations] == ["UNCLEAR_INPUT"]
+
+
+def test_note_kar_liye_hain_counts_as_an_added_claim():
+    from data_engine import claims_added
+    assert claims_added("Maine note kar liye hain.") and claims_added("Do packs note kar liya.")
+    assert not claims_added("Kya main note kar loon?")
