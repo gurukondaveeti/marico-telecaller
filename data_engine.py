@@ -1392,11 +1392,37 @@ class CallSession:
         if self.user_turns <= self.pending_cancel["user_turn"]:
             return {"ok": True, "status": "waiting_for_retailer_answer", "order_status": self._order_status(),
                     "instruction": "Still not cancelled. Ask why and wait for the retailer to answer, then call again."}
+        if (paused := self._cancel_paused_for_offer()):
+            return paused
         if improvement_suggestion.strip() and self.user_turns <= self.pending_cancel["user_turn"] + 1:
             # The retailer has spoken only once since asking to cancel (their reason), so they cannot have answered
             # "what could we do better" yet: a suggestion here was invented (seen live). Ask for it instead.
             improvement_suggestion = ""
         return self._complete_cancel(cat, details, improvement_suggestion)
+
+    def _cancel_paused_for_offer(self) -> dict | None:
+        """The retailer asked to cancel, Priya offered a sales rep / call back, and their yes was for THAT offer:
+        nothing is cancelled. The cancel stays open (the order or cart is kept and flagged at hang-up) and only
+        completes if the retailer then says they still want to cancel."""
+        pc = self.pending_cancel
+        if pc.get("offer_turn") is not None:
+            if self.user_turns > pc["offer_turn"] and wants_to_cancel(self._retailer_words_since(pc["offer_turn"])):
+                pc["offer_turn"] = None
+                return None
+        else:
+            acc = self.rep_offer_accepted(after_turn=pc["user_turn"])
+            if not acc or acc["turn"] <= pc["user_turn"]:
+                return None
+            pc["offer_turn"], pc["offer_kind"] = acc["turn"], acc["kind"]
+            self._note_rep_accepted(acc)
+        who = "a sales representative" if pc.get("offer_kind", "PERSON") == "PERSON" else "a call back"
+        return {"ok": True, "status": "cancel_paused_offer_accepted", "order_status": self._order_status(),
+                "instruction": f"The retailer said yes to {who} contacting them. That yes was NOT for cancelling: "
+                               "nothing is cancelled and the order stays exactly as it is. Tell them in one short line "
+                               "that the sales team will contact them, ask which time suits them and call "
+                               "schedule_callback with the time they say (never promise a time you were not given). "
+                               "Then ask if they need anything else. Only if they say again that they want to "
+                               "cancel, call cancel_order again."}
 
     def _order_status(self) -> str:
         if self.order_id:
@@ -1475,7 +1501,7 @@ class CallSession:
         lane = "HUMAN" if self._wants_person() or _HUMAN_WORDS.search(str(reason or "")) else "AI_REDIAL"
         trigger = "SALES_REP_REQUESTED" if lane == "HUMAN" else "RETAILER_ASKED"
         for c in self.callbacks_booked:  # a new time from the retailer replaces the one booked earlier in this call
-            if c.get("lane") == lane and c.get("booked_by") == "agent":
+            if c.get("lane") == lane:
                 self.engine.follow_ups.set_status(c["callback_id"], "CANCELLED", "Priya", "replaced by a new time",
                                                   self.call_id)
         rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
@@ -1665,12 +1691,36 @@ class CallSession:
     def _open_cart(self) -> list:
         return self._cart_lines()["lines"] if self.cart and not self.order_id else []
 
+    def rep_offer_accepted(self, after_turn: int = -1) -> dict | None:
+        """Priya offered a sales rep (PERSON) or a call back (CALLBACK) in a question and the retailer's very next
+        words were a clear yes to it (CALL-1DC20C41: their 'haan, theek hai' was taken as a yes to cancelling).
+        Latest such offer with agent turn >= after_turn. None if there is none."""
+        found = None
+        for n, line in self.agent_texts:
+            kind = offer_kind(line)
+            if not kind or n < after_turn:
+                continue
+            nxt = next((t for k, t in self.user_texts if k > n and t.strip()), None)
+            k_turn = next((k for k, t in self.user_texts if k > n and t.strip()), None)
+            if nxt and clear_yes(nxt) and not wants_to_cancel(nxt):
+                found = {"kind": kind, "offer": line, "reply": nxt, "turn": k_turn, "agent_turn": n}
+        return found
+
+    def _note_rep_accepted(self, acc: dict) -> None:
+        """Once per call: the retailer said yes to a person (or a call back). Log it for the sales team now."""
+        if acc["kind"] == "PERSON" and not self._logged_ok("HUMAN_ESCALATION") and not any(
+                e["type"] == "HUMAN_ESCALATION" for e in self.auto_escalations):
+            self._auto_escalate("HUMAN_ESCALATION", f"Retailer said yes to a sales representative contacting them "
+                                                    f"(\"{acc['reply'][:120]}\") after: {acc['offer'][:160]}")
+
     def _wants_person(self) -> bool:
         """The retailer asked for a person, or the call reached a point where the rules offer a sales rep callback
         (HUMAN_ESCALATION, LANGUAGE_MISMATCH, second unclear answer). Complaints are not here: a person verifies
         them and no callback is booked (guru, 2026-12-09)."""
+        acc = self.rep_offer_accepted()
         return bool(self.human_requested() or self._logged_ok("HUMAN_ESCALATION")
-                    or self._logged_ok("LANGUAGE_MISMATCH") or self.unclear_count >= 2)
+                    or self._logged_ok("LANGUAGE_MISMATCH") or self.unclear_count >= 2
+                    or (acc and acc["kind"] == "PERSON"))
 
     def _follow_up_reasons(self) -> list[tuple[str, str]]:
         """What is still open at the end of the call and needs a callback: (trigger, reason)."""
@@ -1687,7 +1737,11 @@ class CallSession:
             out.append(("ORDER_CHANGE_NOT_CONFIRMED", f"change to order {self.order_id} not confirmed; the original "
                                                       "order stands"))
         if self._wants_person():
-            out.append(("SALES_REP_REQUESTED", "a sales representative should call the retailer"))
+            acc = self.rep_offer_accepted()
+            out.append(("SALES_REP_REQUESTED", "a sales representative should call the retailer"
+                        + (f" (retailer said yes to the offer: \"{acc['reply'][:100]}\")" if acc else "")))
+        elif (acc := self.rep_offer_accepted()) and acc["kind"] == "CALLBACK" and not self.callbacks_booked:
+            out.append(("CALLBACK_ACCEPTED", f"retailer said yes to a call back (\"{acc['reply'][:100]}\")"))
         return out
 
     def _system_callback(self, trigger: str, detail: str = "", lane: str | None = None,
@@ -1765,6 +1819,8 @@ class CallSession:
                                                           "at": datetime.now().isoformat(timespec="seconds")})
         if (asked := self.human_requested()) and not self._logged_ok("HUMAN_ESCALATION"):
             self._auto_escalate("HUMAN_ESCALATION", f"Retailer asked for a person; the agent did not log it: {asked[:200]}")
+        elif (acc := self.rep_offer_accepted()) and acc["kind"] == "PERSON":
+            self._note_rep_accepted(acc)
         if self.amending:  # the retailer changed a placed order but never confirmed the change
             self._auto_escalate("ORDER_CHANGE_NOT_CONFIRMED",
                                 f"Order {self.order_id} kept as originally confirmed; the retailer asked for changes "
@@ -1970,6 +2026,36 @@ _HUMAN_PHRASES = ("sales wale", "sales wala", "sales waale", "salesman", "sales 
 def asks_for_human(text: str) -> bool:
     low = (text or "").lower()
     return any(p in low for p in _HUMAN_PHRASES)
+
+
+# What Priya says when she offers the retailer a person or a call back (any language: she often keeps the English
+# words). Used only with her line ending in a question AND the retailer's clear yes right after it.
+_OFFER_PERSON = _HUMAN_PHRASES + ("sales team", "sales executive", "team member", "someone from", "सेल्स", "रिप्रेज़ेंटेटिव",
+                                  "रिप्रेजेंटेटिव", "प्रतिनिधि", "सेल्स टीम", "రిప్రజెంటేటివ్", "ప్రతినిధి", "టీమ్",
+                                  "பிரதிநிதி", "விற்பனை", "ಪ್ರತಿನಿಧಿ", "ಸೇಲ್ಸ್", "પ્રતિનિધિ", "প্রতিনিধি")
+_OFFER_CALLBACK = ("call back", "callback", "call you back", "ring you back", "कॉल बैक", "वापस कॉल", "फिर से कॉल",
+                   "फिर कॉल", "दोबारा कॉल", "మళ్ళీ కాల్", "మళ్లీ కాల్", "కాల్ బ్యాక్", "திரும்ப அழைக்க", "மீண்டும் அழை",
+                   "ಮತ್ತೆ ಕರೆ", "wapas call", "dobara call", "phir call", "malli call")
+_CANCEL_WORDS = ("cancel", "kaincal", "कैंसिल", "रद्द", "radd", "रद", "cancel kar", "nahi chahiye", "नहीं चाहिए",
+                 "mat bhejo", "मत भेजो", "వద్దు", "రద్దు", "క్యాన్సిల్", "vendam", "வேண்டாம்", "ரத்து", "ಬೇಡ", "ರದ್ದು",
+                 "no order", "don't want", "do not want", "dont want")
+
+
+def offer_kind(agent_line: str) -> str | None:
+    """'PERSON' if Priya's line (a question) offers a sales rep / person, 'CALLBACK' if it offers a call back."""
+    low = (agent_line or "").lower()
+    if not ends_with_question(agent_line):
+        return None
+    if any(p in low for p in _OFFER_PERSON):
+        return "PERSON"
+    if any(p in low for p in _OFFER_CALLBACK):
+        return "CALLBACK"
+    return None
+
+
+def wants_to_cancel(text: str) -> bool:
+    low = (text or "").lower()
+    return any(w in low for w in _CANCEL_WORDS)
 
 
 CANCELLED_OUTCOMES = {"ORDER_CANCELLED", "CANCELLED_BEFORE_CONFIRM"}

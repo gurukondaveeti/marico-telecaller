@@ -426,8 +426,8 @@ def test_prompt_says_she_speaks_only_as_priya(tmp_path):
 def _msg(**kw):
     from types import SimpleNamespace as NS
     sc = None
-    if any(k in kw for k in ("heard", "said", "audio", "done")):
-        sc = NS(interrupted=False,
+    if any(k in kw for k in ("heard", "said", "audio", "done", "interrupted")):
+        sc = NS(interrupted=kw.get("interrupted", False),
                 input_transcription=NS(text=kw["heard"]) if "heard" in kw else None,
                 output_transcription=NS(text=kw["said"]) if "said" in kw else None,
                 model_turn=NS(parts=[NS(inline_data=NS(data=kw["audio"]))]) if "audio" in kw else None,
@@ -702,3 +702,37 @@ def test_voice_replay_hard_stop_keeps_the_cart_for_a_callback(monkeypatch, tmp_p
     assert [e["action"] for e in rec["line_events"]] == ["hard_stop", "cut"]
     assert rec["outcome"] == "MAX_CALL_LENGTH_CALLBACK" and s.order_id is None   # nothing placed unconfirmed
     assert rec["open_cart"] and rec["open_cart"][0]["sku_id"] == sku
+
+
+def test_voice_replay_keeps_the_line_she_was_interrupted_in(monkeypatch, tmp_path):
+    """CALL-1DC20C41: the retailer talked over her sales-rep offer ("haan, theek hai"). The transcript of what she
+    had said so far was thrown away, so the offer was missing and the yes could not be tied to it."""
+    import voice_agent
+    monkeypatch.setattr(voice_agent, "SUMMARY_HOLD_S", 0.0)         # her audio streams at once
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")
+    script = [
+        _msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(heard="Avunu."), _msg(tool=("verify_retailer_identity", {"is_verified": True})),
+        _msg(said="Kya main sales representative se call karwa doon", audio=b"offer"),
+        _msg(interrupted=True),
+        _msg(heard="हां। ठीक है, ठीक है।"), _msg(done=True),
+    ]
+    _, rec = _replay(monkeypatch, s, script)
+    lines = [t for _, t in s.agent_texts]
+    assert any("sales representative" in l for l in lines), lines
+    assert not s.held_back
+
+
+def test_voice_replay_interrupted_before_it_was_played_is_held_back_not_lost(monkeypatch, tmp_path):
+    s = CallSession(DataStore(out_dir=tmp_path), "R014")             # default hold: audio not yet playing
+    script = [
+        _msg(said="Idi Kumar Stores na andi?", audio=b"open"), _msg(done=True),
+        _msg(heard="Avunu."), _msg(tool=("verify_retailer_identity", {"is_verified": True})),
+        _msg(said="Aapko ek offer hai", audio=b"offer"),
+        _msg(interrupted=True),
+        _msg(heard="ruko"), _msg(done=True),
+    ]
+    played, rec = _replay(monkeypatch, s, script)
+    assert b"offer" not in played
+    assert [h["why"] for h in s.held_back] == ["interrupted_before_played"]
+    assert "Aapko ek offer hai" in s.held_back[0]["text"]

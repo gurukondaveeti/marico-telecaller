@@ -713,9 +713,15 @@ class ReplyGate:
             return fb
         return None
 
-    def interrupt(self) -> None:
+    def interrupt(self) -> tuple[str, str]:
+        """The retailer talked over her. Returns (heard, unheard): the transcript so far of what was already being
+        played, and of what was still held and never played. It used to be thrown away, which lost her line from the
+        transcript (and with it, e.g., a sales-rep offer the retailer then said yes to: CALL-1DC20C41)."""
+        text = "".join(self.text)
+        heard, unheard = (text, "") if self.streaming else ("", text)
         self._clear()
         self.fallback, self.dropped_at, self.late_text = None, None, False
+        return heard, unheard
 
 
 def summary_reply(steps: list[tuple[str, bool]]) -> tuple[str, list[str], list[int]]:
@@ -945,7 +951,16 @@ async def run_voice(rid: str, model: str, on_event: EventFn = console_events, se
                             if sc.interrupted:  # barge-in: drop queued audio
                                 while not playback.empty():
                                     playback.get_nowait()
-                                gate.interrupt()
+                                if not turn_held:
+                                    cut_heard, cut_unheard = gate.interrupt()
+                                    if cut_unheard.strip():  # held, never played: not heard
+                                        session.held_back.append({"turn": session.user_turns, "text": cut_unheard.strip(),
+                                                                  "why": "interrupted_before_played"})
+                                        on_event("held_back", {"text": cut_unheard.strip()})
+                                    if (cut_line := "".join(agent_buf) + cut_heard).strip():  # what was played: keep it
+                                        on_event("agent_transcript", {"text": cut_line.strip(), "interrupted": True})
+                                        session.note_agent_text(cut_line)
+                                    agent_buf.clear()
                             if sc.input_transcription and sc.input_transcription.text:
                                 user_buf.append(sc.input_transcription.text)
                                 hangup_at[0] = None

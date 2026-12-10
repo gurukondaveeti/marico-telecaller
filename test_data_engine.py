@@ -1108,3 +1108,75 @@ def test_do_not_call_cancels_open_callbacks(store, tmp_path):
     s.call_tool("set_do_not_call", {"reason": "asked"})
     s.close()
     assert DecisionEngine(store).follow_ups.open_items("R002") == []
+
+
+# ── A yes to Priya's sales-rep offer is not a yes to cancelling (CALL-1DC20C41) ─────────────────────────
+REP_OFFER = "Samajh sakti hoon. Kya main aapke liye hamare sales representative se baat karwa doon?"
+
+
+def _confirmed_then_price_complaint(store):
+    s, sku = _placed(store)
+    s.note_user_turn("haan")
+    oid = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
+    said(s, "ab wo price bahut hai, cancel karo")
+    assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["status"] == "cancel_requested_not_done"
+    return s, oid
+
+
+def test_yes_to_the_rep_offer_does_not_cancel_the_confirmed_order(store, tmp_path):
+    s, oid = _confirmed_then_price_complaint(store)
+    said(s, "हां। ठीक है, ठीक है।", agent_before=REP_OFFER)
+    r = s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})
+    assert r["status"] == "cancel_paused_offer_accepted" and "NOT for cancelling" in r["instruction"]
+    assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["status"] == "cancel_paused_offer_accepted"
+    assert s.placed_order["confirmation_status"] == "CONFIRMED" and s.order_id == oid
+    rec = s.close()
+    assert rec["outcome"] == "ORDER_PLACED" and rec["cancelled_order_ids"] == []
+    assert {e["type"] for e in rec["auto_escalations"]} == {"HUMAN_ESCALATION", "CANCEL_NOT_COMPLETED"}
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and cb[0]["lane"] == "HUMAN" and cb[0]["owner"].startswith("Sales team")
+    assert "sales representative" in cb[0]["reason"] and cb[0]["order_id"] == oid
+
+
+def test_after_the_offer_a_clear_cancel_still_cancels(store):
+    s, oid = _confirmed_then_price_complaint(store)
+    said(s, "haan theek hai", agent_before=REP_OFFER)
+    assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["status"] == "cancel_paused_offer_accepted"
+    said(s, "nahi, order cancel kar do", agent_before="Sales team aapko call karegi. Aur kuch chahiye?")
+    r = s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})
+    assert r["status"] == "cancelled" and s.close()["outcome"] == "ORDER_CANCELLED"
+
+
+def test_cancel_goes_through_when_the_yes_was_for_the_cancel(store):
+    s, oid = _confirmed_then_price_complaint(store)
+    said(s, "haan, cancel hi karo", agent_before="Kya aap order cancel karna chahte hain?")
+    assert s.call_tool("cancel_order", {"reason_category": "PRICE_TOO_HIGH"})["status"] == "cancelled"
+
+
+def test_accepted_rep_offer_without_a_tool_call_still_books_the_sales_team(store, tmp_path):
+    s = session(store)
+    said(s, "haan ji", agent_before="Kya main hamare sales team se call karwa doon?")
+    rec = s.close()
+    assert [e["type"] for e in rec["auto_escalations"]] == ["HUMAN_ESCALATION"]
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and cb[0]["lane"] == "HUMAN" and cb[0]["trigger"] == "SALES_REP_REQUESTED"
+    assert "haan ji" in cb[0]["reason"]
+
+
+def test_accepted_plain_callback_offer_books_a_redial(store, tmp_path):
+    s = session(store)
+    said(s, "ha theek hai", agent_before="Kya main aapko shaam ko call back kar doon?")
+    s.close()
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and cb[0]["lane"] == "AI_REDIAL" and cb[0]["trigger"] == "CALLBACK_ACCEPTED"
+
+
+def test_offers_that_were_not_accepted_book_nothing(store, tmp_path):
+    for agent, retailer in [("Sales representative aapko call karega.", "haan"),          # a statement, not a question
+                            ("Kya sales representative se baat karwa doon?", "nahi chahiye"),
+                            ("Kya sales representative se baat karwa doon?", "kal dekhte hain"),
+                            ("Kya aap 5 piece lena chahenge?", "haan")]:                  # not an offer of a person
+        s = session(store)
+        said(s, retailer, agent_before=agent)
+        s.close()
+    assert not (tmp_path / "callbacks.jsonl").exists()
