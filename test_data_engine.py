@@ -256,19 +256,122 @@ def test_feedback_after_cancel_is_captured(store, tmp_path):
     assert last["type"] == "FEEDBACK_AFTER_CANCEL" and "chhote pack" in last["retailer_words"]
 
 
-def test_unfinished_cancel_completed_at_hang_up(store, tmp_path):
+def _lines(path):
+    return [json.loads(l) for l in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []
+
+
+def test_unfinished_cancel_never_cancels_a_confirmed_order(store, tmp_path):
+    """guru 2026-12-10: confirmed orders are never cancelled by the system. Hang-up with the cancel half-done keeps
+    the order, flags it for a person to check before dispatch, escalates and books an ASAP callback."""
     s, sku = _placed(store)
-    before = store.stock("R002", sku["SKU_ID"])
     s.note_user_turn("haan")
-    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    oid = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
+    after_order = store.stock("R002", sku["SKU_ID"])
     s.note_user_turn("yeh order cancel kar do")
     s.call_tool("cancel_order", {})
     s.note_user_turn("deo bik nahi raha")          # agent never calls cancel_order again
+    rec = s.close()
+    assert s.outcome == "ORDER_PLACED" and rec["order_id"] == oid and store.stock("R002", sku["SKU_ID"]) == after_order
+    order = json.loads((tmp_path / "orders" / f"{oid}.json").read_text(encoding="utf-8"))
+    assert order["confirmation_status"] == "CONFIRMED" and "deo bik nahi" in order["cancel_request_open"]["retailer_words"]
+    can = _lines(tmp_path / "cancellations.jsonl")[-1]
+    assert can["stage"] == "NOT_COMPLETED_ORDER_KEPT" and can["needs_human_follow_up"]
+    assert [e["type"] for e in rec["auto_escalations"]] == ["CANCEL_NOT_COMPLETED"]
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and cb[0]["trigger"] == "CANCEL_NOT_COMPLETED" and cb[0]["priority"] == "ASAP"
+    assert cb[0]["order_id"] == oid and rec["callbacks"][0]["booked_by"] == "system"
+
+
+def test_confirm_closes_an_open_cancel_so_hang_up_keeps_the_order(store, tmp_path):
+    """CALL-B93D3BA3: cancel opened, quantity fixed, order confirmed, then close() cancelled the confirmed order."""
+    s = session(store)
+    sku = in_stock_sku(store, "R002", 10)["SKU_ID"]
+    said(s, "3 de do")
+    assert add(s, sku, 3)["ok"]
+    said(s, "nahi, cancel kar do")
+    assert s.call_tool("cancel_order", {})["status"] == "cancel_requested_not_done"
+    said(s, "achha 5 kar do")
+    assert add(s, sku, 5, action="update")["ok"]
+    s.call_tool("get_cart_summary")
+    said(s, "haan confirm")
+    oid = s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["order_id"]
+    assert s.pending_cancel is None
+    rec = s.close()
+    assert rec["outcome"] == "ORDER_PLACED" and rec["order_id"] == oid and rec["cancelled_order_ids"] == []
+    assert json.loads((tmp_path / "orders" / f"{oid}.json").read_text(encoding="utf-8"))["confirmation_status"] == "CONFIRMED"
+    assert [c["stage"] for c in _lines(tmp_path / "cancellations.jsonl")] == ["WITHDRAWN_BY_CONFIRM"]
+    assert not (tmp_path / "callbacks.jsonl").exists()             # settled call: nothing to call back about
+
+
+def test_retailer_can_still_cancel_a_confirmed_order_in_two_steps(store):
+    s, _ = _placed(store)
+    s.note_user_turn("haan")
+    s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})
+    assert _cancel(s, {"reason_category": "ENOUGH_STOCK"})["status"] == "cancelled"
+    assert s.close()["outcome"] == "ORDER_CANCELLED"
+
+
+def test_unconfirmed_cart_at_call_end_books_a_callback(store, tmp_path):
+    s = session(store)
+    sku = in_stock_sku(store, "R002", 10)["SKU_ID"]
+    said(s, "4 de do")
+    assert add(s, sku, 4)["ok"]
+    said(s, "achha bye")                                           # hangs up before confirming
+    rec = s.close()
+    assert rec["outcome"] == "ABANDONED_WITH_CART" and rec["open_cart"][0]["qty"] == 4
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and cb[0]["trigger"] == "ORDER_NOT_CONFIRMED" and cb[0]["open_cart"][0]["sku_id"] == sku
+
+
+def test_unfinished_cancel_of_a_cart_keeps_it_open_for_the_callback(store, tmp_path):
+    s = session(store)
+    sku = in_stock_sku(store, "R002", 10)["SKU_ID"]
+    said(s, "4 de do")
+    add(s, sku, 4)
+    said(s, "cancel karo")
+    s.call_tool("cancel_order", {})
+    said(s, "baad mein dekhte hain")
+    rec = s.close()
+    assert rec["open_cart"][0]["qty"] == 4 and rec["outcome"] == "ABANDONED_WITH_CART"
+    assert _lines(tmp_path / "cancellations.jsonl")[-1]["stage"] == "NOT_COMPLETED_CART_KEPT"
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and "asked to cancel" in cb[0]["reason"]
+
+
+def test_sales_rep_request_without_a_callback_books_one(store, tmp_path):
+    """CALL-B93D3BA3: HUMAN_ESCALATION logged, Priya promised a rep call, no schedule_callback ran."""
+    s = session(store)
+    said(s, "sales representative se baat karni hai")
+    s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION", "details": "wants rep"})
     s.close()
-    assert s.outcome == "ORDER_CANCELLED" and store.stock("R002", sku["SKU_ID"]) == before
-    rec = json.loads((tmp_path / "cancellations.jsonl").read_text(encoding="utf-8").splitlines()[-1])
-    assert rec["completed_by"] == "SYSTEM_AT_HANG_UP" and rec["needs_human_follow_up"]
-    assert rec["retailer_words_after_request"] == "deo bik nahi raha"
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert len(cb) == 1 and cb[0]["trigger"] == "SALES_REP_REQUESTED"
+
+
+def test_callback_the_retailer_chose_is_not_duplicated(store, tmp_path):
+    s = session(store)
+    said(s, "sales wale ko bolo shaam 5 baje call kare")
+    s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION"})
+    s.call_tool("schedule_callback", {"preferred_time": "5 PM today", "reason": "rep"})
+    s.runtime_end("MAX_CALL_LENGTH", "call reached 8 minutes")
+    rec = s.close()
+    cb = _lines(tmp_path / "callbacks.jsonl")
+    assert [c["preferred_time"] for c in cb] == ["5 PM today"] and rec["callbacks"][0]["booked_by"] == "agent"
+
+
+def test_no_callback_after_do_not_call_or_wrong_person(tmp_path):
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.verified = True
+    said(s, "sales wale se baat karao, aur ab call mat karna")
+    s.call_tool("set_do_not_call", {"reason": "asked"})
+    s.close()
+    s2 = CallSession(store, "R011")
+    said(s2, "galat number hai")
+    s2.call_tool("verify_retailer_identity", {"is_verified": False})
+    s2.runtime_end("NO_RESPONSE")
+    s2.close()
+    assert not (tmp_path / "callbacks.jsonl").exists()
 
 
 def test_call_log_written_once(store, tmp_path):
@@ -850,7 +953,7 @@ def test_runtime_end_silent_line_books_a_callback_and_next_call_resumes(tmp_path
     assert s2.call_tool("verify_retailer_identity", {"is_verified": True})["previous_call"]["open_cart"]
 
 
-def test_runtime_end_keeps_a_settled_call_as_it_was(tmp_path):
+def test_runtime_end_keeps_the_order_and_still_books_an_asap_callback(tmp_path):
     from data_engine import CallSession, DataStore
     s = CallSession(DataStore(out_dir=tmp_path), "R002")
     s.verified = True
@@ -861,5 +964,7 @@ def test_runtime_end_keeps_a_settled_call_as_it_was(tmp_path):
     assert s.call_tool("confirm_and_submit_order", {"retailer_said_yes": True})["ok"]
     s.runtime_end("MAX_CALL_LENGTH", "call reached 8 minutes")
     assert s.outcome == "ORDER_PLACED" and s.runtime_end_kind == "MAX_CALL_LENGTH"
-    assert not (tmp_path / "callbacks.jsonl").exists()           # nothing open: no callback needed
-    assert s.close()["open_cart"] == []
+    cb = json.loads((tmp_path / "callbacks.jsonl").read_text(encoding="utf-8"))   # guru: any cut call gets one
+    assert cb["priority"] == "ASAP" and cb["reason"].startswith("MAX_CALL_LENGTH") and cb["order_id"] == s.order_id
+    rec = s.close()
+    assert rec["open_cart"] == [] and len(rec["callbacks"]) == 1                  # close() adds no second one

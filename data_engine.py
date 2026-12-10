@@ -417,7 +417,7 @@ class DecisionEngine:
                 continue
             if rec.get("retailer_id") == rid:
                 last = rec
-        if not last or last.get("outcome") not in self.RESUME_OUTCOMES:
+        if not last or (last.get("outcome") not in self.RESUME_OUTCOMES and not last.get("open_cart")):
             return None
         try:
             ended = datetime.fromisoformat(str(last.get("ended_at")))
@@ -525,6 +525,7 @@ class CallSession:
     auto_escalations: list = field(default_factory=list)   # logged by close() because the agent did not
     pending_cancel: dict | None = None  # set by the first cancel_order call; the reason must come after it
     completed_cancel: dict | None = None  # the cancellation done in this call (for the feedback follow-up)
+    callbacks_booked: list = field(default_factory=list)  # every callback of this call (retailer-chosen or system)
     _logged: bool = False
     events: list[dict] = field(default_factory=list)
     allow_dnc: bool = False  # tests only
@@ -965,6 +966,7 @@ class CallSession:
             if q > st:
                 return {"ok": False, "error": "stock_changed", "sku_id": sku, "available_stock": st,
                         "message": "Stock changed since this line was added. Tell the retailer and revise."}
+        self._cancel_closed_by_confirm()
         if self.order_id:  # amendment of the order placed earlier in this call
             return self._save_amendment()
         r = self.store.retailer(self.retailer_id)
@@ -989,6 +991,15 @@ class CallSession:
                 "file": str(path), "instruction": "Say in one short line that the order is placed, then ask if they "
                                                   "need anything else. No goodbye yet: end_call only after they "
                                                   "answer."}
+
+    def _cancel_closed_by_confirm(self) -> None:
+        """The retailer confirmed after asking to cancel: they chose the order, so the cancel request is closed and
+        the order can never be cancelled at hang-up. Seen live (CALL-B93D3BA3): cancel opened, quantity fixed,
+        order confirmed, and close() then cancelled the confirmed Rs 3,700 order."""
+        if self.pending_cancel:
+            self.store.append_jsonl("cancellations", {**self._cancel_base("WITHDRAWN", "", ""),
+                                                      "stage": "WITHDRAWN_BY_CONFIRM"})
+            self.pending_cancel = None
 
     def _save_amendment(self) -> dict:
         """Re-confirmation of a changed placed order: same order_id, stock moved by the difference only."""
@@ -1181,8 +1192,9 @@ class CallSession:
         """CS02 / CS09 / CS13 follow-up. Never creates an order."""
         rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "preferred_time": preferred_time, "reason": reason,
-               "language": self.language, "created_at": datetime.now().isoformat(timespec="seconds")}
+               "language": self.language, "booked_by": "agent", "created_at": datetime.now().isoformat(timespec="seconds")}
         self.store.append_jsonl("callbacks", rec)
+        self.callbacks_booked.append(rec)
         if not self.outcome:
             self.outcome = "CALLBACK_SCHEDULED"
         return {"ok": True, **rec, "instruction": "Confirm the time back to the retailer. Do not push an order."}
@@ -1316,13 +1328,7 @@ class CallSession:
         A placed order stays placed. Called by the runtime, never by the model."""
         if self.technical_failure_reason is None:
             self.technical_failure_reason = reason
-            open_cart = self._cart_lines()["lines"] if self.cart and not self.order_id else []
-            self.store.append_jsonl("callbacks", {
-                "callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
-                "retailer_id": self.retailer_id, "preferred_time": "as soon as possible (system retry)",
-                "reason": "TECHNICAL_FAILURE: " + reason[:200], "language": self.language, "auto_logged": True,
-                "open_cart": open_cart, "order_id": self.order_id,
-                "created_at": datetime.now().isoformat(timespec="seconds")})
+            self._system_callback("TECHNICAL_FAILURE", reason)
             if self.outcome != "ORDER_PLACED":
                 self.outcome = "TECHNICAL_FAILURE_CALLBACK"
             self.end_reason = "technical failure: " + reason[:120]
@@ -1332,32 +1338,95 @@ class CallSession:
 
     def runtime_end(self, kind: str, detail: str = "") -> None:
         """The runtime ends the call by itself (never the model): NO_RESPONSE (the line stayed silent after "can you
-        hear me?") or MAX_CALL_LENGTH (hard stop). Books a callback when nothing settled the call yet or a cart is
-        still unconfirmed (saved as open_cart, so the next call can pick it up). A placed order stays placed; an
-        unconfirmed change to it is escalated by close() and the original order stands."""
+        hear me?") or MAX_CALL_LENGTH (hard stop). Always books an as-soon-as-possible callback, even when an order
+        was placed (guru, 2026-12-10), with any unconfirmed cart saved as open_cart so the next call can pick it up.
+        A placed order stays placed; an unconfirmed change to it is escalated by close() and the original stands."""
         if self.ended:
             return
-        open_cart = self._cart_lines()["lines"] if self.cart and not self.order_id else []
-        if open_cart or not self.outcome:
-            self.store.append_jsonl("callbacks", {
-                "callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
-                "retailer_id": self.retailer_id, "preferred_time": "next calling window (system retry)",
-                "reason": kind + (": " + detail[:200] if detail else ""), "language": self.language,
-                "auto_logged": True, "open_cart": open_cart, "order_id": self.order_id,
-                "created_at": datetime.now().isoformat(timespec="seconds")})
+        why = [detail] if detail else []
+        why += [text for _, text in self._follow_up_reasons()]
+        if self.order_id and not self.amending:
+            why.append(f"order {self.order_id} was placed in this call")
+        self._system_callback(kind, "; ".join(why))
         if not self.outcome:
             self.outcome = kind + "_CALLBACK"
         self.runtime_end_kind = kind
         self.end_reason = kind.lower().replace("_", " ") + (": " + detail[:120] if detail else "")
         self.ended = True
 
+    SYSTEM_CALLBACK_TIME = "as soon as possible (system retry, within their calling window)"
+
+    def _open_cart(self) -> list:
+        return self._cart_lines()["lines"] if self.cart and not self.order_id else []
+
+    def _wants_person(self) -> bool:
+        """The retailer asked for a person, or the call reached a point where the rules offer a sales rep callback
+        (HUMAN_ESCALATION, LANGUAGE_MISMATCH, second unclear answer). Complaints are not here: a person verifies
+        them and no callback is booked (guru, 2026-12-09)."""
+        return bool(self.human_requested() or self._logged_ok("HUMAN_ESCALATION")
+                    or self._logged_ok("LANGUAGE_MISMATCH") or self.unclear_count >= 2)
+
+    def _follow_up_reasons(self) -> list[tuple[str, str]]:
+        """What is still open at the end of the call and needs a callback: (trigger, reason)."""
+        out = []
+        if self.pending_cancel and self.order_id:
+            out.append(("CANCEL_NOT_COMPLETED", f"retailer asked to cancel confirmed order {self.order_id} but the "
+                                                "cancel was not completed, so the order stands: check with them "
+                                                "before dispatch"))
+        if self.cart and not self.order_id:
+            out.append(("ORDER_NOT_CONFIRMED", "order not confirmed" + (" (they had asked to cancel it)"
+                                                                        if self.pending_cancel else "")
+                        + ": open cart attached"))
+        if self.amending:
+            out.append(("ORDER_CHANGE_NOT_CONFIRMED", f"change to order {self.order_id} not confirmed; the original "
+                                                      "order stands"))
+        if self._wants_person():
+            out.append(("SALES_REP_REQUESTED", "a sales representative should call the retailer"))
+        return out
+
+    def _system_callback(self, trigger: str, detail: str = "") -> dict | None:
+        """A callback the system books by itself (never the model), as soon as possible. One per call: a callback
+        already booked in this call stands (the retailer's chosen time wins). Never after do-not-call or a wrong
+        number. Carries any unconfirmed cart and the placed order id, so the next call can pick up where it stopped."""
+        if self.callbacks_booked or self.outcome in ("DO_NOT_CALL", "WRONG_PERSON") or self.verified is False:
+            return None
+        rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
+               "retailer_id": self.retailer_id, "preferred_time": self.SYSTEM_CALLBACK_TIME, "priority": "ASAP",
+               "trigger": trigger, "reason": trigger + (": " + detail[:300] if detail else ""),
+               "language": self.language, "auto_logged": True, "booked_by": "system",
+               "open_cart": self._open_cart(), "order_id": self.order_id,
+               "created_at": datetime.now().isoformat(timespec="seconds")}
+        self.store.append_jsonl("callbacks", rec)
+        self.callbacks_booked.append(rec)
+        return rec
+
+    def _keep_order_with_open_cancel(self) -> None:
+        """Hang-up with a cancel request still open. A confirmed order is never cancelled by the system (guru,
+        2026-12-10): it stands, its file is flagged for a person to check with the retailer before dispatch, and
+        the call books a callback. An unconfirmed cart stays as the open cart (nothing goes to the distributor)."""
+        rec = {**self._cancel_base("NOT_COMPLETED", "", ""), "needs_human_follow_up": True}
+        if self.order_id and self.placed_order:
+            rec.update({"stage": "NOT_COMPLETED_ORDER_KEPT", "order_id": self.order_id})
+            self.placed_order = {**self.placed_order, "cancel_request_open": {
+                "cancel_id": rec["id"], "retailer_words": rec["retailer_words_after_request"], "at": rec["at"],
+                "note": "Retailer asked to cancel; the cancel was not completed. Check with them before dispatch."}}
+            self.store.write_json("orders", self.order_id, self.placed_order)
+            self._auto_escalate("CANCEL_NOT_COMPLETED",
+                                f"Order {self.order_id} stands as confirmed; the retailer asked to cancel it but the "
+                                f"cancel was not completed: {rec['retailer_words_after_request'][:200]}")
+        else:
+            rec["stage"] = "NOT_COMPLETED_CART_KEPT"
+        self.store.append_jsonl("cancellations", rec)
+        self.pending_cancel = None
+
     def close(self, outcome: str | None = None) -> dict:
         """Called by the agent runtime when the conversation ends (not an LLM tool). Safe to call twice."""
         if self._logged:
             return {"call_id": self.call_id, "outcome": self.outcome, "already_logged": True}
         self._logged = True
+        follow_up = self._follow_up_reasons() if self.verified else []  # read before anything below changes it
         if self.pending_cancel and self.verified:  # retailer asked to cancel; the agent never completed it
-            self._complete_cancel("NOT_CAPTURED", "", "", auto=True)
+            self._keep_order_with_open_cancel()
         if self.completed_cancel and not self.completed_cancel["has_improvement"]:
             words = self._retailer_words_since(self.completed_cancel["turn"])
             if words:  # what the retailer said after the cancel, i.e. their answer to "what could we do better"
@@ -1375,6 +1444,8 @@ class CallSession:
         if self.unclear_qty_blocks and not self._logged_ok("UNCLEAR_INPUT"):
             self._auto_escalate("UNCLEAR_INPUT", f"{self.unclear_qty_blocks} unclear quantity answer(s) blocked; the "
                                                  "agent did not log UNCLEAR_INPUT")
+        if follow_up:  # unconfirmed order, open cancel, unsaved change or a sales rep wanted: book the callback
+            self._system_callback(follow_up[0][0], "; ".join(text for _, text in follow_up))
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True
@@ -1389,6 +1460,8 @@ class CallSession:
                "held_back_replies": self.held_back, "reply_timing": self.reply_timing,
                "technical_failure": self.technical_failure_reason,
                "runtime_end": self.runtime_end_kind, "line_events": self.line_events,
+               "callbacks": [{k: c.get(k) for k in ("callback_id", "preferred_time", "reason", "booked_by")}
+                             for c in self.callbacks_booked],
                # what was still open, so the next call to this retailer can pick it up (DecisionEngine.last_call)
                "open_cart": self._cart_lines()["lines"] if self.cart and not self.order_id else []}
         self.store.append_jsonl("call_log", rec)
