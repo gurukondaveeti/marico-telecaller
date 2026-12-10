@@ -21,7 +21,7 @@ import re
 import sqlite3
 import uuid
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
@@ -300,9 +300,278 @@ def value_weight(order_value, order_median, monthly_sales, sales_median) -> floa
     return sum(parts) / len(parts) if parts else 1.0
 
 
+# ── Follow-ups: who acts on each callback, and by when ───────────────────────
+# Two lanes (guru, 2026-12-10). AI_REDIAL: Priya calls again (line cut, time limit, silent line, unconfirmed cart,
+# "call me later"); due callbacks go to the top of her call queue, done when she reaches the retailer, handed to a
+# person after MAX_REDIAL_ATTEMPTS failed tries. HUMAN: the sales team of the retailer's distributor follows up
+# (sales rep wanted, half-done cancel, unsaved order change, a language Priya cannot serve), plus complaint checks
+# and discount notes, which never promise the retailer a call. The Excel has no rep names, so the owner is the
+# distributor's sales team; production maps it to a named rep in the CRM. Status changes are appended to
+# callback_status.jsonl (the callback records themselves are never rewritten).
+HUMAN_TRIGGERS = ("CANCEL_NOT_COMPLETED", "ORDER_CHANGE_NOT_CONFIRMED", "SALES_REP_REQUESTED", "REDIALS_FAILED")
+BEFORE_DISPATCH_H = 2      # a half-done cancel or unsaved change must be checked before the order ships
+CHECK_DUE_H = 24           # complaint checks and discount notes
+MAX_REDIAL_ATTEMPTS = 3
+OPEN_STATES = ("OPEN", "IN_PROGRESS", "ATTEMPT_FAILED")
+CLOSED_STATES = ("DONE", "CANCELLED", "HANDED_TO_HUMAN")
+_HUMAN_WORDS = re.compile(r"\b(rep|representative|sales|human|person|manager|team|executive|salesman|language)\b", re.I)
+_DAY_AFTER = re.compile(r"\b(day after|parso|parson)\b", re.I)
+_TOMORROW = re.compile(r"\b(tomorrow|tmrw|kal|naale|nalai|naalai|repu|udya|kaal|agle din)\b", re.I)
+_EVENING = re.compile(r"\b(evening|shaam|sham|saam|night|raat|malai|sanje|saayantram|sayantram|sandhya)\b", re.I)
+_MORNING = re.compile(r"\b(morning|subah|subha|kaalai|beligge|udayam|sakali|sakaale)\b", re.I)
+_AFTERNOON = re.compile(r"\b(afternoon|dopahar|dopehar|madhyanam|lunch)\b", re.I)
+
+
+def next_window_slot(now: datetime, window: str | None) -> datetime:
+    """The earliest moment at or after now inside the retailer's calling window (now if no window is known)."""
+    w = _parse_window(window or "")
+    if not w:
+        return now
+    start, end = datetime.combine(now.date(), w[0]), datetime.combine(now.date(), w[1])
+    if now < start:
+        return start
+    if now < end:
+        return now
+    return start + timedelta(days=1)
+
+
+def in_window(when: datetime, window: str | None) -> bool:
+    w = _parse_window(window or "")
+    return bool(w and w[0] <= when.time() < w[1])
+
+
+def parse_callback_time(text: str, now: datetime) -> datetime | None:
+    """The time a retailer asked to be called, from free text: 'after 5 PM', 'kal 11 baje', 'tomorrow evening',
+    'in 2 hours', '17:30'. None when it names no time at all ('later', 'jab free ho'). A bare hour of 1-7 is
+    afternoon/evening (a shop's day), 8-11 is morning, unless the words say otherwise."""
+    t = str(text or "").lower()
+    if not t.strip():
+        return None
+    if (m := re.search(r"(\d{1,2})\s*(hours?|hrs?|ghante|ghanta|gante)\b", t)):
+        return now + timedelta(hours=int(m.group(1)))
+    if (m := re.search(r"(\d{1,3})\s*(minutes?|mins?|minat|nimisham)\b", t)):
+        return now + timedelta(minutes=int(m.group(1)))
+    days = 2 if _DAY_AFTER.search(t) else 1 if _TOMORROW.search(t) else 0
+    hour = minute = None
+    for m in re.finditer(r"\b(\d{1,2})(?:[:.](\d{2}))?\s*(a\.?\s?m\.?|p\.?\s?m\.?)?(?![\d])", t):
+        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        if h > 23 or mi > 59:
+            continue
+        ampm = (m.group(3) or "").replace(".", "").replace(" ", "")
+        if ampm == "pm" and h < 12:
+            h += 12
+        elif ampm == "am" and h == 12:
+            h = 0
+        elif not ampm and h < 12 and (_EVENING.search(t) or _AFTERNOON.search(t)
+                                      or (h <= 7 and not _MORNING.search(t))):
+            h += 12
+        hour, minute = h, mi
+        break
+    if hour is None:
+        if _EVENING.search(t):
+            hour, minute = 17, 0
+        elif _AFTERNOON.search(t):
+            hour, minute = 14, 0
+        elif _MORNING.search(t):
+            hour, minute = 10, 0
+        elif days:
+            return None  # "tomorrow" with no time: the caller uses the retailer's window that day
+        else:
+            return None
+    when = datetime.combine(now.date() + timedelta(days=days), time(hour, minute))
+    if not days and when <= now:
+        when += timedelta(days=1)
+    return when
+
+
+class FollowUps:
+    """Reads callbacks (+ complaint checks and discount notes from escalations) with their current owner, due
+    time and status; changes status; feeds the call queue and the console."""
+
+    def __init__(self, store: DataStore):
+        self.s = store
+
+    def _jsonl(self, name: str) -> list[dict]:
+        p = self.s.out_dir / f"{name}.jsonl"
+        if not p.exists():
+            return []
+        out = []
+        for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return out
+
+    # booking -------------------------------------------------------------------------------------------
+    def owner_for(self, rid: str, lane: str) -> str:
+        if lane != "HUMAN":
+            return "Priya (AI redial)"
+        r = self.s.retailer(rid) or {}
+        return f"Sales team {r.get('Distributor_ID') or '?'}" + (f" ({r['City']})" if r.get("City") else "")
+
+    def plan(self, rid: str, lane: str, trigger: str, preferred_time: str, now: datetime | None = None) -> dict:
+        """Owner and due time for a new callback. A time the retailer named is kept even outside their calling
+        window (flagged); otherwise the next slot in their window. A half-done cancel or unsaved change is due
+        within BEFORE_DISPATCH_H hours."""
+        now = now or datetime.now()
+        window = (self.s.retailer(rid) or {}).get("Preferred_Calling_Window")
+        asked = parse_callback_time(preferred_time, now)
+        if lane == "HUMAN" and trigger in ("CANCEL_NOT_COMPLETED", "ORDER_CHANGE_NOT_CONFIRMED"):
+            due = now + timedelta(hours=BEFORE_DISPATCH_H)
+        elif asked:
+            due = asked
+        elif _TOMORROW.search(str(preferred_time or "")):  # "tomorrow", no time: their window opens tomorrow
+            w = _parse_window(window or "")
+            due = datetime.combine((now + timedelta(days=1)).date(), w[0]) if w else now + timedelta(days=1)
+        else:
+            due = next_window_slot(now, window)
+        return {"lane": lane, "owner": self.owner_for(rid, lane), "due_at": due.isoformat(timespec="minutes"),
+                "outside_window": bool(asked and _parse_window(window or "") and not in_window(asked, window)),
+                "time_understood": bool(asked) or not str(preferred_time or "").strip()
+                                   or preferred_time.startswith("as soon as possible"),
+                "status": "OPEN"}
+
+    def notify(self, item: dict, summary: str) -> None:
+        """Tells the owner (console + notifications.jsonl; email / WhatsApp / CRM task in production)."""
+        self.s.append_jsonl("notifications", {
+            "id": "NTF-" + uuid.uuid4().hex[:6].upper(), "to": item.get("owner"), "follow_up_id": item.get("id"),
+            "retailer_id": item.get("retailer_id"), "due_at": item.get("due_at"), "summary": summary[:300],
+            "channel": "console (email / WhatsApp / CRM task in production)",
+            "at": datetime.now().isoformat(timespec="seconds")})
+
+    # status --------------------------------------------------------------------------------------------
+    def set_status(self, fid: str, status: str, by: str = "sales team", note: str = "", call_id: str | None = None,
+                   due_at: str | None = None) -> dict:
+        status = str(status).upper()
+        if status not in OPEN_STATES + CLOSED_STATES:
+            raise ValueError(f"unknown status {status}")
+        rec = {"id": fid, "status": status, "by": by, "note": note[:300], "call_id": call_id,
+               "at": datetime.now().isoformat(timespec="seconds")}
+        if due_at:
+            rec["due_at"] = due_at
+        self.s.append_jsonl("callback_status", rec)
+        return rec
+
+    def all(self) -> list[dict]:
+        log: dict[str, list] = {}
+        for u in self._jsonl("callback_status"):
+            log.setdefault(u.get("id"), []).append(u)
+        items = []
+        for c in self._jsonl("callbacks"):
+            lane = c.get("lane") or ("HUMAN" if c.get("trigger") in HUMAN_TRIGGERS
+                                     or _HUMAN_WORDS.search(str(c.get("reason") or "")) else "AI_REDIAL")
+            items.append({"id": c.get("callback_id"), "kind": "CALLBACK", "retailer_id": c.get("retailer_id"),
+                          "lane": lane, "owner": c.get("owner") or self.owner_for(c.get("retailer_id"), lane),
+                          "due_at": c.get("due_at") or str(c.get("created_at") or "")[:16],
+                          "reason": c.get("reason"), "preferred_time": c.get("preferred_time"),
+                          "booked_by": c.get("booked_by") or "agent", "outside_window": c.get("outside_window", False),
+                          "open_cart": c.get("open_cart") or [], "order_id": c.get("order_id"),
+                          "call_id": c.get("call_id"), "created_at": c.get("created_at"), "language": c.get("language")})
+        for e in self._jsonl("escalations"):
+            if e.get("type") not in ("COMPLAINT", "DISCOUNT_REQUEST"):
+                continue
+            try:
+                due = (datetime.fromisoformat(str(e.get("at"))) + timedelta(hours=CHECK_DUE_H)).isoformat(timespec="minutes")
+            except ValueError:
+                due = str(e.get("at") or "")[:16]
+            items.append({"id": e.get("id"), "kind": "COMPLAINT_CHECK" if e["type"] == "COMPLAINT" else "DISCOUNT_NOTE",
+                          "retailer_id": e.get("retailer_id"), "lane": "HUMAN",
+                          "owner": self.owner_for(e.get("retailer_id"), "HUMAN"), "due_at": due,
+                          "reason": e.get("details") or e.get("retailer_words") or e["type"],
+                          "retailer_words": e.get("retailer_words"), "preferred_time": None, "booked_by": "agent",
+                          "outside_window": False, "open_cart": [], "order_id": None, "call_id": e.get("call_id"),
+                          "created_at": e.get("at"), "no_callback": True})
+        for it in items:
+            ups = log.get(it["id"], [])
+            it["status"] = ups[-1]["status"] if ups else "OPEN"
+            it["attempts"] = sum(u["status"] == "ATTEMPT_FAILED" for u in ups)
+            it["due_at"] = next((u["due_at"] for u in reversed(ups) if u.get("due_at")), it["due_at"])
+            it["history"] = [{k: u.get(k) for k in ("status", "by", "note", "at")} for u in ups]
+        return items
+
+    def open_items(self, rid: str | None = None, lane: str | None = None) -> list[dict]:
+        return [i for i in self.all() if i["status"] in OPEN_STATES and (rid is None or i["retailer_id"] == rid)
+                and (lane is None or i["lane"] == lane)]
+
+    def queue_state(self, now: datetime) -> dict[str, dict]:
+        """Per retailer: open AI redials due now / later, and whether a sales-team callback is open."""
+        st: dict[str, dict] = {}
+        for i in self.open_items():
+            if i["kind"] != "CALLBACK":
+                continue  # complaint checks and discount notes never hold or move a call
+            e = st.setdefault(i["retailer_id"], {"human": [], "due": [], "later": []})
+            if i["lane"] == "HUMAN":
+                e["human"].append(i)
+            else:
+                e["due" if str(i["due_at"]) <= now.isoformat(timespec="minutes") else "later"].append(i)
+        for e in st.values():
+            e["due"].sort(key=lambda x: str(x["due_at"]))
+            e["later"].sort(key=lambda x: str(x["due_at"]))
+        return st
+
+    def board(self, now: datetime | None = None) -> dict:
+        now = now or datetime.now()
+        stamp = now.isoformat(timespec="minutes")
+        names = {}
+
+        def view(i):
+            rid = i["retailer_id"]
+            if rid not in names:
+                r = self.s.retailer(rid) or {}
+                names[rid] = (r.get("Retailer_Name"), r.get("City"), r.get("Preferred_Calling_Window"))
+            n, city, win = names[rid]
+            return {**i, "retailer_name": n, "city": city, "calling_window": win,
+                    "overdue": i["status"] in OPEN_STATES and str(i["due_at"]) < stamp}
+
+        items = [view(i) for i in self.all()]
+        by_due = lambda i: str(i["due_at"])
+        return {"redial": sorted([i for i in items if i["lane"] == "AI_REDIAL" and i["status"] in OPEN_STATES], key=by_due),
+                "sales_team": sorted([i for i in items if i["lane"] == "HUMAN" and i["status"] in OPEN_STATES], key=by_due),
+                "closed": sorted([i for i in items if i["status"] in CLOSED_STATES],
+                                 key=lambda i: str((i["history"] or [{}])[-1].get("at")), reverse=True)[:8],
+                "now": stamp}
+
+    # after each call -----------------------------------------------------------------------------------
+    def on_call_closed(self, session: "CallSession") -> list[dict]:
+        """Updates the retailer's earlier AI redials after a call: reached -> DONE; not reached -> ATTEMPT_FAILED
+        and re-planned for the next window slot; the MAX_REDIAL_ATTEMPTS-th failure hands it to the sales team.
+        A do-not-call request cancels every open callback for the retailer. Callbacks booked in this call are
+        left alone."""
+        new_ids = {c["callback_id"] for c in session.callbacks_booked}
+        changed = []
+        dnc = session.outcome == "DO_NOT_CALL"
+        for i in self.open_items(session.retailer_id):
+            if i["id"] in new_ids or i["kind"] != "CALLBACK":
+                continue
+            if dnc:
+                changed.append(self.set_status(i["id"], "CANCELLED", "system", "retailer asked not to be called",
+                                               session.call_id))
+            elif i["lane"] != "AI_REDIAL":
+                continue
+            elif session.verified is True:
+                changed.append(self.set_status(i["id"], "DONE", "Priya", f"retailer reached in {session.call_id}",
+                                               session.call_id))
+            elif i["attempts"] + 1 >= MAX_REDIAL_ATTEMPTS:
+                self.set_status(i["id"], "ATTEMPT_FAILED", "Priya", "not reached", session.call_id)
+                changed.append(self.set_status(i["id"], "HANDED_TO_HUMAN", "system",
+                                               f"{MAX_REDIAL_ATTEMPTS} redials did not reach the retailer",
+                                               session.call_id))
+                session._system_callback("REDIALS_FAILED", f"{MAX_REDIAL_ATTEMPTS} redials did not reach the "
+                                                           f"retailer; first callback {i['id']}: {i['reason']}",
+                                         lane="HUMAN", force=True)
+            else:
+                window = (self.s.retailer(session.retailer_id) or {}).get("Preferred_Calling_Window")
+                nxt = next_window_slot(datetime.now() + timedelta(hours=1), window)
+                changed.append(self.set_status(i["id"], "ATTEMPT_FAILED", "Priya", "not reached", session.call_id,
+                                               due_at=nxt.isoformat(timespec="minutes")))
+        return changed
+
+
 class DecisionEngine:
     def __init__(self, store: DataStore):
         self.s = store
+        self.follow_ups = FollowUps(store)
 
     # When to call ----------------------------------------------------------
     def call_queue(self, now: datetime | None = None, respect_window: bool = True) -> list[dict]:
@@ -311,8 +580,12 @@ class DecisionEngine:
         value weight = average of (Typical_Order_Value / its median) and (Estimated_Monthly_Sales / its
         median): the order at stake on this call and the size of the outlet's business, so bigger
         outlets rank higher at equal lateness. A missing figure falls back to the other one.
-        DNC retailers are never returned."""
+        DNC retailers are never returned.
+        Follow-ups come first: a retailer with an AI redial that is due goes to the top (earliest due first,
+        row["callback_due"]); a retailer whose redial is due later, or whose sales team follow-up is still open,
+        is held out until then, so Priya never calls over the sales team or before the time the retailer asked."""
         now = now or datetime.now()
+        follow = self.follow_ups.queue_state(now)
         rows = self.s.all("""SELECT r.Retailer_ID, r.Retailer_Name, r.City, r.Retailer_Segment,
                                     r.Estimated_Monthly_Sales_INR, p.Preferred_Calling_Window,
                                     p.Preferred_Language, p.Purchase_Frequency_Days,
@@ -326,17 +599,25 @@ class DecisionEngine:
         for r in rows:
             if str(r["Do_Not_Call_Flag"]).strip().lower() == "yes":
                 continue
+            f = follow.get(r["Retailer_ID"])
+            if f and (f["human"] or (f["later"] and not f["due"])):
+                continue  # with the sales team, or the retailer asked for a later time
+            due = f["due"][0] if f and f["due"] else None
             win = _parse_window(r["Preferred_Calling_Window"])
             in_window = bool(win and win[0] <= now.time() < win[1])
-            if respect_window and not in_window:
+            if respect_window and not in_window and not (due and due.get("outside_window")):
                 continue
             freq = r["Purchase_Frequency_Days"] or 30
             lateness = (r["days_since_any"] or 0) / freq
             weight = value_weight(r["Typical_Order_Value_INR"], order_median,
                                   r["Estimated_Monthly_Sales_INR"], sales_median)
             out.append({**r, "in_window": in_window, "lateness": round(lateness, 2),
-                        "value_weight": round(weight, 2), "urgency": round(lateness * weight, 3)})
-        return sorted(out, key=lambda x: x["urgency"], reverse=True)
+                        "value_weight": round(weight, 2), "urgency": round(lateness * weight, 3),
+                        "callback_due": {k: due.get(k) for k in ("id", "reason", "due_at", "attempts",
+                                                                 "preferred_time", "outside_window")}
+                        if due else None})
+        return sorted(out, key=lambda x: (x["callback_due"] is None,
+                                          (x["callback_due"] or {}).get("due_at") or "", -x["urgency"]))
 
     # What & how much --------------------------------------------------------
     def recommendations(self, rid: str, top_n: int = 3) -> list[dict]:
@@ -1189,15 +1470,30 @@ class CallSession:
 
     # ── Tool 6 ──────────────────────────────────────────────────────────────
     def schedule_callback(self, preferred_time: str, reason: str = "") -> dict:
-        """CS02 / CS09 / CS13 follow-up. Never creates an order."""
+        """CS02 / CS09 / CS13 follow-up. Never creates an order. Goes to the sales team when the retailer wants a
+        person (or the reason says so), otherwise to Priya's redial queue; due at the time they named."""
+        lane = "HUMAN" if self._wants_person() or _HUMAN_WORDS.search(str(reason or "")) else "AI_REDIAL"
+        trigger = "SALES_REP_REQUESTED" if lane == "HUMAN" else "RETAILER_ASKED"
+        for c in self.callbacks_booked:  # a new time from the retailer replaces the one booked earlier in this call
+            if c.get("lane") == lane and c.get("booked_by") == "agent":
+                self.engine.follow_ups.set_status(c["callback_id"], "CANCELLED", "Priya", "replaced by a new time",
+                                                  self.call_id)
         rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "preferred_time": preferred_time, "reason": reason,
-               "language": self.language, "booked_by": "agent", "created_at": datetime.now().isoformat(timespec="seconds")}
+               "trigger": trigger, "language": self.language, "booked_by": "agent",
+               "open_cart": self._open_cart(), "order_id": self.order_id,
+               "created_at": datetime.now().isoformat(timespec="seconds"),
+               **self.engine.follow_ups.plan(self.retailer_id, lane, trigger, preferred_time)}
         self.store.append_jsonl("callbacks", rec)
         self.callbacks_booked.append(rec)
+        if lane == "HUMAN":
+            self.engine.follow_ups.notify({**rec, "id": rec["callback_id"]},
+                                          f"Call back {self.retailer_id} ({preferred_time}): {reason}")
         if not self.outcome:
             self.outcome = "CALLBACK_SCHEDULED"
-        return {"ok": True, **rec, "instruction": "Confirm the time back to the retailer. Do not push an order."}
+        return {"ok": True, **{k: rec[k] for k in ("callback_id", "call_id", "retailer_id", "preferred_time",
+                                                    "reason", "language", "created_at")},
+                "instruction": "Confirm the time back to the retailer. Do not push an order."}
 
     # ── Tool 7 ──────────────────────────────────────────────────────────────
     def set_do_not_call(self, reason: str = "") -> dict:
@@ -1242,6 +1538,11 @@ class CallSession:
                 instr["UNCLEAR_INPUT"] = "Ask once more, offering the likely options explicitly."
         log = "insights" if t == "MARKET_INSIGHT" else "escalations"
         self.store.append_jsonl(log, rec)
+        if t in ("COMPLAINT", "DISCOUNT_REQUEST"):  # the sales team checks it; no call is promised to the retailer
+            fu = self.engine.follow_ups
+            fu.notify({"id": rec["id"], "owner": fu.owner_for(self.retailer_id, "HUMAN"), "retailer_id": self.retailer_id,
+                       "due_at": (datetime.now() + timedelta(hours=CHECK_DUE_H)).isoformat(timespec="minutes")},
+                      f"{t.replace('_', ' ').lower()} from {self.retailer_id}: {details or rec['retailer_words']}")
         return {"ok": True, **rec, "unclear_count": self.unclear_count, "instruction": instr[t]}
 
     # ── end of call ─────────────────────────────────────────────────────────
@@ -1343,11 +1644,16 @@ class CallSession:
         A placed order stays placed; an unconfirmed change to it is escalated by close() and the original stands."""
         if self.ended:
             return
+        reasons = self._follow_up_reasons()
+        human = [trig for trig, _ in reasons if trig in HUMAN_TRIGGERS]
         why = [detail] if detail else []
-        why += [text for _, text in self._follow_up_reasons()]
+        why += [text for _, text in reasons]
         if self.order_id and not self.amending:
             why.append(f"order {self.order_id} was placed in this call")
-        self._system_callback(kind, "; ".join(why))
+        if human:  # a person must follow up anyway: one sales-team callback that also says the call was cut
+            self._system_callback(human[0], kind + ": " + "; ".join(why))
+        else:
+            self._system_callback(kind, "; ".join(why))
         if not self.outcome:
             self.outcome = kind + "_CALLBACK"
         self.runtime_end_kind = kind
@@ -1384,20 +1690,42 @@ class CallSession:
             out.append(("SALES_REP_REQUESTED", "a sales representative should call the retailer"))
         return out
 
-    def _system_callback(self, trigger: str, detail: str = "") -> dict | None:
-        """A callback the system books by itself (never the model), as soon as possible. One per call: a callback
-        already booked in this call stands (the retailer's chosen time wins). Never after do-not-call or a wrong
-        number. Carries any unconfirmed cart and the placed order id, so the next call can pick up where it stopped."""
-        if self.callbacks_booked or self.outcome in ("DO_NOT_CALL", "WRONG_PERSON") or self.verified is False:
+    def _system_callback(self, trigger: str, detail: str = "", lane: str | None = None,
+                         force: bool = False) -> dict | None:
+        """A callback the system books by itself (never the model), as soon as possible. Lane HUMAN (sales team
+        of the distributor) for the HUMAN_TRIGGERS, else AI_REDIAL (Priya). At most one per lane per call, and
+        none once a sales-team callback exists (the person handles everything): a callback already booked in
+        this call stands, so the retailer's chosen time wins. Never after do-not-call or a wrong number (force:
+        failed redials still reach a person). Carries any unconfirmed cart and the placed order id."""
+        lane = lane or ("HUMAN" if trigger in HUMAN_TRIGGERS else "AI_REDIAL")
+        if not force and (self.outcome in ("DO_NOT_CALL", "WRONG_PERSON") or self.verified is False):
+            return None
+        if self.outcome == "DO_NOT_CALL":
+            return None
+        if any(c.get("lane", "AI_REDIAL") in ("HUMAN", lane) for c in self.callbacks_booked):
+            return None
+        reason = trigger + (": " + detail[:300] if detail else "")
+        fu = self.engine.follow_ups
+        earlier = [i for i in fu.open_items(self.retailer_id, lane) if i["kind"] == "CALLBACK"
+                   and i["call_id"] != self.call_id]
+        if earlier and (lane == "HUMAN" or self.verified is not True):
+            # Already open from an earlier call: a failed redial counts as an attempt on it (on_call_closed), and
+            # the sales team gets this call's reason as a note on their open item instead of a second task.
+            if lane == "HUMAN":
+                fu.set_status(earlier[0]["id"], earlier[0]["status"], "system", f"again in {self.call_id}: {reason}",
+                              self.call_id)
             return None
         rec = {"callback_id": "CB-" + uuid.uuid4().hex[:6].upper(), "call_id": self.call_id,
                "retailer_id": self.retailer_id, "preferred_time": self.SYSTEM_CALLBACK_TIME, "priority": "ASAP",
-               "trigger": trigger, "reason": trigger + (": " + detail[:300] if detail else ""),
+               "trigger": trigger, "reason": reason,
                "language": self.language, "auto_logged": True, "booked_by": "system",
                "open_cart": self._open_cart(), "order_id": self.order_id,
-               "created_at": datetime.now().isoformat(timespec="seconds")}
+               "created_at": datetime.now().isoformat(timespec="seconds"),
+               **self.engine.follow_ups.plan(self.retailer_id, lane, trigger, self.SYSTEM_CALLBACK_TIME)}
         self.store.append_jsonl("callbacks", rec)
         self.callbacks_booked.append(rec)
+        if lane == "HUMAN":
+            self.engine.follow_ups.notify({**rec, "id": rec["callback_id"]}, rec["reason"])
         return rec
 
     def _keep_order_with_open_cancel(self) -> None:
@@ -1445,7 +1773,9 @@ class CallSession:
             self._auto_escalate("UNCLEAR_INPUT", f"{self.unclear_qty_blocks} unclear quantity answer(s) blocked; the "
                                                  "agent did not log UNCLEAR_INPUT")
         if follow_up:  # unconfirmed order, open cancel, unsaved change or a sales rep wanted: book the callback
-            self._system_callback(follow_up[0][0], "; ".join(text for _, text in follow_up))
+            human = [trig for trig, _ in follow_up if trig in HUMAN_TRIGGERS]
+            self._system_callback((human or [follow_up[0][0]])[0], "; ".join(text for _, text in follow_up))
+        self.engine.follow_ups.on_call_closed(self)  # earlier redials to this retailer: done, retried or handed over
         if not self.outcome:
             self.outcome = outcome or ("NO_ORDER" if not self.cart else "ABANDONED_WITH_CART")
         self.ended = True
@@ -1460,8 +1790,8 @@ class CallSession:
                "held_back_replies": self.held_back, "reply_timing": self.reply_timing,
                "technical_failure": self.technical_failure_reason,
                "runtime_end": self.runtime_end_kind, "line_events": self.line_events,
-               "callbacks": [{k: c.get(k) for k in ("callback_id", "preferred_time", "reason", "booked_by")}
-                             for c in self.callbacks_booked],
+               "callbacks": [{k: c.get(k) for k in ("callback_id", "preferred_time", "reason", "booked_by", "lane",
+                                                    "owner", "due_at")} for c in self.callbacks_booked],
                # what was still open, so the next call to this retailer can pick it up (DecisionEngine.last_call)
                "open_cart": self._cart_lines()["lines"] if self.cart and not self.order_id else []}
         self.store.append_jsonl("call_log", rec)

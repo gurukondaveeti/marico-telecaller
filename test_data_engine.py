@@ -2,7 +2,7 @@
 Run: python -m pytest -q test_data_engine.py
 """
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 
@@ -968,3 +968,143 @@ def test_runtime_end_keeps_the_order_and_still_books_an_asap_callback(tmp_path):
     assert cb["priority"] == "ASAP" and cb["reason"].startswith("MAX_CALL_LENGTH") and cb["order_id"] == s.order_id
     rec = s.close()
     assert rec["open_cart"] == [] and len(rec["callbacks"]) == 1                  # close() adds no second one
+
+
+# ── Follow-ups: lanes, owners, due times, status (guru, 2026-12-10) ─────────────
+def test_callback_time_parsing():
+    from data_engine import parse_callback_time
+    now = datetime(2026, 12, 10, 11, 0)
+    assert parse_callback_time("after 5 PM", now) == datetime(2026, 12, 10, 17, 0)
+    assert parse_callback_time("shaam 5 baje", now) == datetime(2026, 12, 10, 17, 0)
+    assert parse_callback_time("kal 11 baje", now) == datetime(2026, 12, 11, 11, 0)
+    assert parse_callback_time("tomorrow evening", now) == datetime(2026, 12, 11, 17, 0)
+    assert parse_callback_time("2:00 AM", now) == datetime(2026, 12, 11, 2, 0)        # passed today -> tomorrow
+    assert parse_callback_time("in 2 hours", now) == datetime(2026, 12, 10, 13, 0)
+    assert parse_callback_time("10 baje", now) == datetime(2026, 12, 11, 10, 0)
+    assert parse_callback_time("17:30", now) == datetime(2026, 12, 10, 17, 30)
+    for vague in ["later", "jab free ho", "", "as soon as possible (system retry, within their calling window)"]:
+        assert parse_callback_time(vague, now) is None
+
+
+def test_next_window_slot():
+    from data_engine import next_window_slot
+    d = datetime(2026, 12, 10, 9, 0)
+    assert next_window_slot(d, "10:00-12:00") == datetime(2026, 12, 10, 10, 0)
+    assert next_window_slot(d.replace(hour=11), "10:00-12:00") == d.replace(hour=11)
+    assert next_window_slot(d.replace(hour=13), "10:00-12:00") == datetime(2026, 12, 11, 10, 0)
+
+
+def _cut_call(store, rid="R002"):
+    s = CallSession(store, rid)
+    s.verified = True
+    sku = in_stock_sku(store, rid, 10)["SKU_ID"]
+    said(s, "4 de do")
+    assert add(s, sku, 4)["ok"]
+    s.runtime_end("MAX_CALL_LENGTH", "call reached 8 minutes")
+    s.close()
+    return s
+
+
+def test_cut_call_goes_to_priyas_redial_queue_at_the_top(store, tmp_path):
+    s = _cut_call(store)
+    cb = _lines(tmp_path / "callbacks.jsonl")[0]
+    assert cb["lane"] == "AI_REDIAL" and cb["owner"] == "Priya (AI redial)" and cb["status"] == "OPEN"
+    due = datetime.fromisoformat(cb["due_at"])
+    eng = DecisionEngine(store)
+    q = eng.call_queue(now=due, respect_window=False)
+    assert q[0]["Retailer_ID"] == "R002" and q[0]["callback_due"]["id"] == cb["callback_id"]
+    assert [r["urgency"] for r in q[1:]] == sorted([r["urgency"] for r in q[1:]], reverse=True)
+    before = eng.call_queue(now=due - timedelta(minutes=5), respect_window=False) if due.minute or due.hour else q
+    if before is not q:                                                     # not due yet: held out of the queue
+        assert "R002" not in [r["Retailer_ID"] for r in before]
+
+
+def test_reaching_the_retailer_closes_the_redial(store, tmp_path):
+    s = _cut_call(store)
+    s2 = CallSession(store, "R002")
+    s2.verified = True
+    s2.close()
+    item = next(i for i in DecisionEngine(store).follow_ups.all() if i["id"] == s.callbacks_booked[0]["callback_id"])
+    assert item["status"] == "DONE"
+
+
+def test_three_failed_redials_hand_over_to_the_sales_team(store, tmp_path):
+    s = _cut_call(store)
+    first = s.callbacks_booked[0]["callback_id"]
+    for _ in range(3):
+        n = CallSession(store, "R002")                       # nobody answers
+        n.runtime_end("NO_RESPONSE", "silent")
+        n.close()
+    fu = DecisionEngine(store).follow_ups
+    item = next(i for i in fu.all() if i["id"] == first)
+    assert item["status"] == "HANDED_TO_HUMAN" and item["attempts"] == 3
+    human = fu.open_items("R002", "HUMAN")
+    assert len(human) == 1 and human[0]["owner"].startswith("Sales team D") and "redials" in human[0]["reason"]
+    assert fu.open_items("R002", "AI_REDIAL") == []                      # failed redials never pile up
+    assert "R002" not in [r["Retailer_ID"] for r in DecisionEngine(store).call_queue(respect_window=False)]
+
+
+def test_sales_rep_callback_is_owned_by_the_distributor_team_and_holds_priya(store, tmp_path):
+    s = session(store)
+    said(s, "sales wale se baat karni hai, kal 11 baje")
+    s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION"})
+    r = s.call_tool("schedule_callback", {"preferred_time": "kal 11 baje", "reason": "sales rep"})
+    assert r["ok"] and "owner" not in r and "due_at" not in r              # the model is not given the routing
+    s.close()
+    cb = _lines(tmp_path / "callbacks.jsonl")[-1]
+    dist = store.retailer("R002")["Distributor_ID"]
+    assert cb["lane"] == "HUMAN" and cb["owner"].startswith(f"Sales team {dist}") and cb["due_at"].endswith("11:00")
+    assert len(_lines(tmp_path / "callbacks.jsonl")) == 1                   # close() adds no second one
+    note = _lines(tmp_path / "notifications.jsonl")[-1]
+    assert note["to"] == cb["owner"] and note["follow_up_id"] == cb["callback_id"]
+    eng = DecisionEngine(store)
+    assert "R002" not in [r["Retailer_ID"] for r in eng.call_queue(respect_window=False)]   # sales team has it
+    eng.follow_ups.set_status(cb["callback_id"], "DONE", note="rep called")
+    assert "R002" in [r["Retailer_ID"] for r in eng.call_queue(respect_window=False)]
+
+
+def test_busy_retailer_callback_waits_for_the_time_they_asked(store, tmp_path):
+    s = session(store)
+    said(s, "abhi busy hoon, shaam 5 baje call karna")
+    s.call_tool("schedule_callback", {"preferred_time": "5 PM", "reason": "busy"})
+    s.close()
+    cb = _lines(tmp_path / "callbacks.jsonl")[-1]
+    assert cb["lane"] == "AI_REDIAL" and cb["due_at"].endswith("17:00")
+    due = datetime.fromisoformat(cb["due_at"])
+    eng = DecisionEngine(store)
+    assert "R002" not in [r["Retailer_ID"] for r in eng.call_queue(now=due - timedelta(hours=1), respect_window=False)]
+    assert eng.call_queue(now=due, respect_window=False)[0]["Retailer_ID"] == "R002"
+
+
+def test_new_time_replaces_the_earlier_one(store, tmp_path):
+    s = session(store)
+    said(s, "5 baje")
+    first = s.call_tool("schedule_callback", {"preferred_time": "5 PM", "reason": "busy"})["callback_id"]
+    said(s, "nahi, 6 baje")
+    s.call_tool("schedule_callback", {"preferred_time": "6 PM", "reason": "busy"})
+    s.close()
+    fu = DecisionEngine(store).follow_ups
+    assert next(i for i in fu.all() if i["id"] == first)["status"] == "CANCELLED"
+    assert [i["due_at"][-5:] for i in fu.open_items("R002")] == ["18:00"]
+
+
+def test_complaint_is_a_sales_team_check_without_a_callback(store, tmp_path):
+    s = session(store)
+    said(s, "pichli baar 16 aaye, 10 bole the")
+    s.call_tool("log_escalation_or_insight", {"type": "COMPLAINT", "details": "16 instead of 10"})
+    s.close()
+    assert not (tmp_path / "callbacks.jsonl").exists()
+    items = DecisionEngine(store).follow_ups.board()["sales_team"]
+    assert items[0]["kind"] == "COMPLAINT_CHECK" and items[0]["no_callback"] and items[0]["owner"].startswith("Sales team")
+    assert _lines(tmp_path / "notifications.jsonl")[-1]["follow_up_id"] == items[0]["id"]
+    assert "R002" in [r["Retailer_ID"] for r in DecisionEngine(store).call_queue(respect_window=False)]  # never held
+
+
+def test_do_not_call_cancels_open_callbacks(store, tmp_path):
+    _cut_call(store)
+    s = CallSession(store, "R002")
+    s.verified = True
+    said(s, "ab call mat karna")
+    s.call_tool("set_do_not_call", {"reason": "asked"})
+    s.close()
+    assert DecisionEngine(store).follow_ups.open_items("R002") == []

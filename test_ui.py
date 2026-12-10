@@ -169,3 +169,26 @@ def test_second_call_transcript_reaches_an_open_page(tmp_path):
     kinds = [e["kind"] for e in new]
     assert kinds[0] == "call_started" and "agent_transcript" in kinds
     assert all(e["seq"] > last for e in new)
+
+
+def test_followups_panel_api_and_status(tmp_path):
+    from data_engine import CallSession, DataStore
+    store = DataStore(out_dir=tmp_path)
+    s = CallSession(store, "R002")
+    s.verified = True
+    s.note_user_turn("sales wale se baat karni hai")
+    s.call_tool("log_escalation_or_insight", {"type": "HUMAN_ESCALATION"})
+    s.close()
+    c = TestClient(create_app(store=store, client_factory=lambda: None, text_model="fake"))
+    b = c.get("/api/followups").json()
+    assert len(b["sales_team"]) == 1 and b["sales_team"][0]["retailer_name"] and b["redial"] == []
+    fid = b["sales_team"][0]["id"]
+    assert "R002" not in [r["Retailer_ID"] for r in c.get("/api/queue").json()]       # held for the sales team
+    assert c.post(f"/api/followups/{fid}/status", json={"status": "IN_PROGRESS"}).status_code == 200
+    assert c.get("/api/followups").json()["sales_team"][0]["status"] == "IN_PROGRESS"
+    assert c.post(f"/api/followups/{fid}/status", json={"status": "BOGUS"}).status_code == 400
+    assert c.post("/api/followups/CB-NOPE/status", json={"status": "DONE"}).status_code == 404
+    assert c.post(f"/api/followups/{fid}/status", json={"status": "DONE", "note": "rep called"}).status_code == 200
+    b = c.get("/api/followups").json()
+    assert b["sales_team"] == [] and b["closed"][0]["id"] == fid
+    assert "R002" in [r["Retailer_ID"] for r in c.get("/api/queue").json()]
